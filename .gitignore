@@ -1,0 +1,67 @@
+# Python environments, caches and test output
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+
+# Generated installers and Python packages
+/build/
+/dist/
+*.egg-info/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Case folders can contain live captures, even in the demos
+/Sample Cases/
+/cases/
+acquisitions/
+evidence/
+Evidence/
+/reports/
+/exports/
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal
+*.log
+*.evtx
+*.dmp
+*.mem
+*.vmem
+*.raw
+*.dd
+*.img
+*.[Ee][0-9][0-9]
+*.vhd
+*.vhdx
+
+# Private test media and local Git backups
+/tests/images/
+*.bundle
+*.evtx.*
+*.pcap
+*.pcapng
+*.hiv
+*.reg
+History
+Login Data
+Cookies

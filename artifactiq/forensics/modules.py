@@ -1,0 +1,365 @@
+"""Analysis modules: pull forensic artifacts out of indexed evidence.
+
+Each module reads files from the evidence (read-only), works on a temporary
+copy, and emits artifacts. Extracted copies are hashed and the hashes saved.
+"""
+from __future__ import annotations
+
+import hashlib
+import csv
+import json
+import re
+import tempfile
+import sqlite3
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .fsimage import Cancelled
+from .investigation import _parse_time
+from ..core.case import CaseError
+from .mitre import TECHNIQUES, tag
+
+_NS = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
+
+
+class Ctx:
+    def __init__(self, case, reader, source, workdir, cancel):
+        self.case, self.reader, self.source, self.workdir, self.cancel = case, reader, source, workdir, cancel
+        self.out, self.notes = [], []
+        workdir.mkdir(parents=True, exist_ok=True)
+
+    def files(self, where, params=()):
+        return self.case.rows(
+            f"SELECT * FROM files WHERE source_id=? AND is_dir=0 AND deleted=0 AND ({where})",
+            (self.source["id"], *params))
+
+    def extract(self, f) -> Path:
+        dest = self.workdir / f"{f['id']}_{re.sub(r'[^A-Za-z0-9._-]', '_', f['name'])}"
+        md5, sha = hashlib.md5(), hashlib.sha256()
+        with open(dest, "wb") as out:
+            for chunk in self.reader.iter_chunks(self.source, f):
+                if self.cancel():
+                    raise Cancelled()
+                out.write(chunk)
+                md5.update(chunk)
+                sha.update(chunk)
+        if self.source["kind"] == "file" and self.source["sha256"] and sha.hexdigest() != self.source["sha256"]:
+            raise CaseError(f"SHA-256 mismatch for {f['path']} against the source baseline.")
+        self.case.set_file_hashes(f["id"], md5.hexdigest(), sha.hexdigest())
+        return dest
+
+    def add(self, f, module, category, type_, slug, ts, title, details):
+        if self.cancel():
+            raise Cancelled()
+        t = tag(slug, details)
+        tid, conf = t if t else (None, None)
+        name, tactic = TECHNIQUES.get(tid, (None, None))
+        self.out.append(dict(file_id=f["id"], module=module, category=category, type=type_, ts=int(ts or 0),
+                             title=title, details=json.dumps(details, default=str), mitre_id=tid,
+                             mitre_name=name, tactic=tactic, confidence=conf))
+
+
+def _epoch(dt: datetime) -> int:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+# ---------------------------------------------------------------- Event logs
+EVTX = {  # event id -> (slug, label)
+    "4688": ("process_created", "Process created"), "4104": ("powershell", "PowerShell script block"),
+    "4697": ("service_installed", "Service installed"), "5140": ("share", "Network share accessed"),
+    "5156": ("connection", "Network connection permitted"), "4663": ("access", "Object accessed"),
+    "4624": ("logon", "Logon"), "4625": ("failed_logon", "Failed logon"), "4634": ("logoff", "Logoff"),
+    "4647": ("logoff", "Logoff"), "4648": ("explicit_logon", "Logon with explicit credentials"),
+    "4672": ("priv_logon", "Privileged logon"), "4698": ("task_created", "Scheduled task created"),
+    "4720": ("account_created", "User account created"), "4722": ("account_enabled", "User account enabled"),
+    "4724": ("password_reset", "Password reset attempt"), "4732": ("group_add", "Member added to local group"),
+    "1102": ("log_cleared", "Security audit log cleared"), "104": ("log_cleared", "Event log cleared"),
+    "7045": ("service_installed", "Service installed"), "6005": ("boot", "Event log service started (boot)"),
+    "6006": ("shutdown", "Event log service stopped (shutdown)"),
+}
+
+
+def _evtx_title(label, eid, d):
+    who = d.get("TargetUserName") or d.get("SubjectUserName") or ""
+    if eid in ("4624", "4625", "4648", "4634", "4647", "4672"):
+        src = d.get("IpAddress") or d.get("WorkstationName") or ""
+        extra = f" (type {d['LogonType']})" if d.get("LogonType") else ""
+        return f"{label}: {who}{extra}" + (f" from {src}" if src not in ("", "-") else "")
+    if eid == "7045":
+        return f"{label}: {d.get('ServiceName', '')}  {d.get('ImagePath', '')}".strip()
+    if eid == "4698":
+        return f"{label}: {d.get('TaskName', '')}"
+    if eid in ("4720", "4722", "4724", "4732"):
+        return f"{label}: {who}"
+    return label
+
+
+def _evtx_record(xml: str):
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return None
+    sysel = root.find("e:System", _NS)
+    if sysel is None:
+        return None
+    eid = (sysel.findtext("e:EventID", default="", namespaces=_NS) or "").strip()
+    tc = sysel.find("e:TimeCreated", _NS)
+    prov = sysel.find("e:Provider", _NS)
+    data = {}
+    ed = root.find("e:EventData", _NS)
+    if ed is not None:
+        for i, el in enumerate(ed.findall("e:Data", _NS)):
+            data[el.get("Name") or f"Data{i}"] = el.text or ""
+    ud = root.find("e:UserData", _NS)  # 104 stores its data here
+    if ud is not None:
+        for el in ud.iter():
+            if el.text and el.text.strip():
+                data[el.tag.split('}')[-1]] = el.text.strip()
+    return dict(eid=eid, ts=tc.get("SystemTime") if tc is not None else None,
+                provider=prov.get("Name") if prov is not None else None,
+                record_id=sysel.findtext("e:EventRecordID", default="", namespaces=_NS),
+                channel=sysel.findtext("e:Channel", default="", namespaces=_NS),
+                computer=sysel.findtext("e:Computer", default="", namespaces=_NS), data=data)
+
+
+def evtx_module(ctx: Ctx):
+    import Evtx.Evtx as Evtx
+    for f in ctx.files("lower(ext)='evtx'"):
+        path = ctx.extract(f)
+        try:
+            with Evtx.Evtx(str(path)) as log:
+                for rec in log.records():
+                    if ctx.cancel():
+                        raise Cancelled()
+                    r = _evtx_record(rec.xml())
+                    if not r or not r["eid"]:
+                        continue
+                    slug, label = EVTX.get(r["eid"], ("", f"Event {r['eid']}"))
+                    if "sysmon" in (r["provider"] or "").lower():
+                        label = {"1": "process_created", "3": "network_connection",
+                                 "11": "file_created"}.get(r["eid"], f"Sysmon event {r['eid']}")
+                        slug = ""
+                    _, ts = _parse_time(r["ts"])
+                    details = {**r["data"], "event_id": r["eid"], "log": f["name"], "provider": r["provider"],
+                               "record_id": r["record_id"], "channel": r["channel"],
+                               "original_time": r["ts"], "computer": r["computer"]}
+                    ctx.add(f, "Event logs", "Event Logs", label, slug, ts, _evtx_title(label, r["eid"], r["data"]), details)
+        except Cancelled:
+            raise
+        except Exception as exc:
+            ctx.notes.append(f"{f['name']}: {exc}")
+
+
+# ------------------------------------------------------------------ Registry
+def registry_module(ctx: Ctx):
+    from Registry import Registry
+    for f in ctx.files("lower(name) IN ('system','software')"):
+        hive = Registry.Registry(str(ctx.extract(f)))
+        if f["name"].lower() == "system":
+            usb = None
+            for cs in ("ControlSet001", "ControlSet002", "CurrentControlSet"):
+                try:
+                    usb = hive.open(f"{cs}\\Enum\\USBSTOR")
+                    break
+                except Exception:
+                    continue
+            if usb is None:
+                ctx.notes.append("SYSTEM hive: no USBSTOR key (no USB storage history)")
+                continue
+            for cls in usb.subkeys():
+                for inst in cls.subkeys():
+                    try:
+                        friendly = inst.value("FriendlyName").value()
+                    except Exception:
+                        friendly = cls.name()
+                    ctx.add(f, "Registry", "USB Devices", "USB storage device", "usb_connected", _epoch(inst.timestamp()),
+                            f"USB device: {friendly}", {"device_class": cls.name(), "serial": inst.name(),
+                                                        "friendly_name": friendly, "source": "SYSTEM\\USBSTOR (key last write)"})
+        else:
+            for sub in ("Microsoft\\Windows\\CurrentVersion\\Run", "Microsoft\\Windows\\CurrentVersion\\RunOnce"):
+                try:
+                    key = hive.open(sub)
+                except Exception:
+                    continue
+                for v in key.values():
+                    ctx.add(f, "Registry", "Persistence", "Run key entry", "run_key", _epoch(key.timestamp()),
+                            f"Autorun: {v.name()} = {v.value()}", {"key": sub, "name": v.name(), "command": str(v.value())})
+            try:
+                uninstall = hive.open("Microsoft\\Windows\\CurrentVersion\\Uninstall")
+            except Exception:
+                continue
+            for k in uninstall.subkeys():
+                try:
+                    name = k.value("DisplayName").value()
+                except Exception:
+                    continue
+                ctx.add(f, "Registry", "Installed Programs", "Installed program", "program", _epoch(k.timestamp()),
+                        f"Installed: {name}", {"name": name, "key": k.name()})
+
+
+# --------------------------------------------------------------- Web history
+def _chrome_ts(t):
+    return int(t / 1_000_000 - 11644473600) if t else 0
+
+
+def _cols(db, table):
+    return {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+
+
+def browser_module(ctx: Ctx):
+    where = "lower(name) IN ('history', 'places.sqlite') OR lower(name) LIKE '%history.sqlite'"
+    for f in ctx.files(where):
+        path = ctx.extract(f)
+        browser = "Firefox" if f["name"].lower() == "places.sqlite" else next(
+            (b for b in ("Edge", "Brave", "Chrome") if b.lower() in f["path"].lower()), "Chromium")
+        db = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)
+        try:
+            if browser == "Firefox":
+                for url, title, vc, ts in db.execute("SELECT url,title,visit_count,last_visit_date FROM moz_places WHERE last_visit_date IS NOT NULL"):
+                    ctx.add(f, "Web history", "Web Activity", "Visited page", "visit", (ts or 0) // 1_000_000,
+                            f"Visited: {title or url}", {"url": url, "title": title, "visits": vc, "browser": browser})
+                continue
+            if {"url", "visit_time"} <= _cols(db, "visits"):
+                visits = ("SELECT u.url,u.title,u.visit_count,v.visit_time FROM visits v "
+                          "JOIN urls u ON u.id=v.url")
+            else:
+                visits = "SELECT url,title,visit_count,last_visit_time FROM urls"
+            for url, title, vc, ts in db.execute(visits):
+                ctx.add(f, "Web history", "Web Activity", "Visited page", "visit", _chrome_ts(ts),
+                        f"Visited: {title or url}", {"url": url, "title": title, "visits": vc, "browser": browser})
+            if "downloads" in {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                have = _cols(db, "downloads")
+                sel = ", ".join(c if c in have else f"NULL AS {c}" for c in
+                                ("target_path", "start_time", "end_time", "total_bytes", "tab_url", "referrer"))
+                for target, st, et, size, tab, ref in db.execute(f"SELECT {sel} FROM downloads"):
+                    fname = (target or "").replace("\\", "/").rsplit("/", 1)[-1]
+                    ctx.add(f, "Web history", "Web Activity", "File download", "download", _chrome_ts(et or st),
+                            f"Downloaded: {fname}", {"file": fname, "saved_to": target, "bytes": size,
+                                                     "from_page": tab, "referrer": ref, "browser": browser})
+        except sqlite3.Error as exc:
+            ctx.notes.append(f"{f['name']}: {exc}")
+        finally:
+            db.close()
+
+
+# ----------------------------------------------------------------- USB log
+_RE_DEV = re.compile(r">>>\s+\[Device Install.*? - (.+?)\]")
+_RE_T = re.compile(r">>>\s+Section start (\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d)")
+
+
+def setupapi_module(ctx: Ctx):
+    for f in ctx.files("lower(name)='setupapi.dev.log'"):
+        with ctx.extract(f).open("r", errors="replace") as stream:
+            _setupapi_records(ctx, f, stream)
+
+
+def _setupapi_records(ctx, f, stream):
+    dev = None
+    for line in stream:
+        m = _RE_DEV.search(line)
+        if m:
+            dev = m.group(1).strip()
+            continue
+        t = _RE_T.search(line)
+        if t and dev:
+            if dev.upper().startswith(("USBSTOR", "USB\\")):
+                ctx.add(f, "USB install log", "USB Devices", "USB device first installed", "usb_connected", None,
+                        f"USB device installed: {dev}",
+                        {"device_id": dev, "source": "setupapi.dev.log", "local_time": t.group(0),
+                         "time_note": "Local timestamp; source UTC offset unknown."})
+            dev = None
+
+
+def structured_events(ctx):
+    for f in ctx.files("lower(ext) IN ('json','jsonl','csv')"):
+        if f["size"] > 64 * 1024 * 1024:
+            ctx.notes.append(f"{f['name']}: exceeds the 64 MiB structured import limit")
+            continue
+        try:
+            with ctx.extract(f).open(encoding="utf-8-sig", newline="") as stream:
+                if f["ext"].lower() == "csv":
+                    records = csv.DictReader(stream)
+                elif f["ext"].lower() == "jsonl":
+                    records = (json.loads(line) for line in stream if line.strip())
+                else:
+                    records = json.load(stream)
+                if isinstance(records, dict):
+                    records = records.get("events", [records])
+                for row in records or []:
+                    if ctx.cancel():
+                        raise Cancelled()
+                    if not isinstance(row, dict):
+                        continue
+                    eid = str(row.get("event_id") or row.get("EventID") or row.get("EventId") or "")
+                    if eid:
+                        row["event_id"] = eid
+                    slug, label = EVTX.get(eid, ("", eid))
+                    kind = row.get("type") or row.get("event_type") or label
+                    if not kind:
+                        continue
+                    stamp = row.get("timestamp") or row.get("ts_utc") or row.get("time") or row.get("TimeCreated")
+                    _, epoch = _parse_time(stamp)
+                    title = str(row.get("detail") or row.get("message") or row.get("description") or kind)
+                    ctx.add(f, "Structured events", str(row.get("category") or "Imported Events"),
+                            str(kind), slug, epoch, title, row)
+        except (ValueError, TypeError, UnicodeError, csv.Error) as exc:
+            ctx.notes.append(f"{f['name']}: {exc}")
+
+
+def registry_export(ctx):
+    for f in ctx.files("lower(ext)='reg'"):
+        raw = ctx.extract(f).read_bytes()
+        data = raw.decode("utf-16" if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else "utf-8-sig", errors="replace")
+        key = ""
+        for line in data.splitlines():
+            if ctx.cancel():
+                raise Cancelled()
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                key = line[1:-1]
+            elif "=" in line and key:
+                name, value = line.split("=", 1)
+                details = dict(key=key, name=name.strip('"'), value=value.strip('"'))
+                if key.lower().endswith(("\\currentversion\\run", "\\currentversion\\runonce")):
+                    ctx.add(f, "Registry export", "Persistence", "Run key entry", "run_key", None,
+                            f"Autorun: {name} = {value}", details)
+                elif "\\usbstor\\" in key.lower():
+                    details["device_id"] = key.split("\\")[-1]
+                    ctx.add(f, "Registry export", "USB Devices", "USB registry value", "usb_connected",
+                            None, f"USB registry: {value}", details)
+                else:
+                    ctx.add(f, "Registry export", "Registry", "Registry value", "", None, name, details)
+
+
+MODULES = [("Structured events", structured_events), ("Registry exports", registry_export),
+           ("Event logs (EVTX)", evtx_module), ("Registry hives", registry_module),
+           ("Web history", browser_module), ("USB install log", setupapi_module)]
+
+
+def run_modules(case, reader, source_id: int, progress=None, cancel=lambda: False):
+    progress = progress or (lambda m: None)
+    source = case.get_source(source_id)
+    artifacts = []
+    with tempfile.TemporaryDirectory(prefix="artifactiq-") as temp:
+        workdir = Path(temp)
+        for name, fn in MODULES:
+            if cancel():
+                raise Cancelled()
+            progress(f"Analyzing {source['name']}: {name}...")
+            ctx = Ctx(case, reader, source, workdir, cancel)
+            try:
+                fn(ctx)
+            except (CaseError, Cancelled):
+                raise
+            except Exception as exc:
+                ctx.notes.append(f"module error: {exc}")
+            artifacts.extend(ctx.out)
+            case.log("Analysis module run", f"{source['name']} / {name}: {len(ctx.out)} artifacts"
+                     + (f"; notes: {'; '.join(ctx.notes)[:300]}" if ctx.notes else ""))
+    if cancel():
+        raise Cancelled()
+    case.replace_artifacts(source_id, artifacts)
+    return len(artifacts)
