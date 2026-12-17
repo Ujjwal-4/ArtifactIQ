@@ -19,7 +19,8 @@ def evidence_key(branch, events):
     signatures = []
     for ref in branch["event_refs"]:
         event = events[ref]
-        fields = {k: v for k, v in event.items() if k not in ("artifact_id", "phase4_id")}
+        fields = {k: v for k, v in event.items() if k not in ("artifact_id", "phase4_id", "activity_level", "activity",
+                                                                     "activity_rule", "activity_reason", "supporting_refs")}
         signatures.append(json.dumps(fields, sort_keys=True, ensure_ascii=False))
     for signature in sorted(signatures):
         digest.update(signature.encode() + b"\0")
@@ -54,11 +55,26 @@ def report_html(case, result, full=False):
     if not result["event_count"]:
         body.append("<p>Add a data source and run analysis to generate findings.</p>")
     else:
-        body.extend(["<h2>Risk triage</h2>", f"<h1>{result['risk']['score']} / 100 · {esc(result['risk']['label'])}</h1>",
-                     f"<p>{esc(summary['executive_summary'])}</p>",
-                     "<p>Each distinct technique contributes its highest severity weight (0, 3, 8, 15 or 25). "
-                     "Repeat non-informational findings add two points each, up to six per technique. "
-                     "Score = round(100 × (1 − 0.985<sup>points</sup>)).</p>"])
+        body.extend(["<h2>Investigation priority</h2>", f"<h1>{result['risk']['score']} / 100 · {esc(result['risk']['label'])}</h1>",
+                     "<p>These rules prioritize review. They do not measure vulnerability or prove compromise. "
+                     "Normal means no elevated pattern matched. Missing logs can limit the assessment.</p>",
+                     f"<p>{esc(summary['executive_summary'])}</p>"])
+        risk = result["risk"]
+        body.append("<h2>Activity classification</h2>")
+        for level, count in risk["counts"].items():
+            body.append(f"<p><b>{esc(level)}</b> · {count:,} records</p>")
+        body.append("<h3>Score breakdown</h3><p>Highest tier sets the base (0, 20, 60 or 90). "
+                    "Up to two other distinct rules at the same elevated tier add five points each. "
+                    "Repeated matches add zero.</p>")
+        for item in risk["contributions"]:
+            body.append(f"<p>{esc(item['rule'])} · {item['matches']:,} records · {item['points']} points</p>")
+        shown = set()
+        for e in sorted(result["timeline"], key=lambda e: -e["activity_level"]):
+            if e["activity_level"] and e["activity_rule"] not in shown:
+                shown.add(e["activity_rule"])
+                refs = ", ".join([e["phase4_id"], *e["supporting_refs"]])
+                body.append(f"<p><b>{esc(e['activity'])} · {esc(e['activity_rule'])}</b><br>"
+                            f"{esc(e['activity_reason'])} ({esc(refs)})</p>")
     body.append("<h2>Sources</h2>")
     source_counts = Counter(e["source_id"] for e in result["timeline"])
     for s in case.list_sources():
@@ -73,9 +89,24 @@ def report_html(case, result, full=False):
     if full and result["predictions"]:
         body.append("<h2>Activity predictions</h2>")
         for prediction in result["predictions"]:
-            match = f"Candidate later record: artifact-{prediction['match_id']}" if prediction["match_id"] else "Unverified"
-            body.append(f"<p><b>{esc(prediction['title'])}</b><br>Trigger: artifact-{prediction['trigger_id']} · "
-                        f"{match}<br>{esc(prediction['advice'])}</p>")
+            body.append(f"<h3>{esc(prediction['category'])} · {esc(prediction['title'])} · {esc(prediction['subject'])}</h3>"
+                        f"<p>{esc(prediction['context'])} · {prediction['minutes']} minute window · "
+                        f"{prediction['count']} triggers · {prediction['matched']} distinct candidate records<br>"
+                        f"{esc(prediction['advice'])}</p>")
+            for link in prediction["links"]:
+                match = f" → artifact-{link['match_id']} (+{link['elapsed']:g}s)" if link["match_id"] else ""
+                body.append(f"<p>artifact-{link['trigger_id']}{match} · {esc(link['status'])} · {esc(link['reason'])}</p>")
+                if link.get("checks"):
+                    if "history" in link:
+                        body.append(f"<p>First observed actions across {link['history']} prior sessions on this host "
+                                    "of the same type. Counts reflect log coverage, not probabilities.</p>")
+                    for check in link["checks"]:
+                        aid = check["match_id"]
+                        result_label = f"artifact-{aid} (+{check['elapsed']:g}s)" if aid else "No linked record"
+                        if check.get("method"):
+                            result_label += " · " + esc(check["method"])
+                        frequency = f" · first in {check['first']}" if "first" in check else ""
+                        body.append(f"<p>{esc(check['title'])}{frequency} · {result_label}</p>")
     body.append("<h2>ATT&amp;CK findings</h2>")
     findings = result["findings"] if full else result["findings"][:12]
     for f in findings:
@@ -85,7 +116,8 @@ def report_html(case, result, full=False):
         body.append("<h2>Parsed event timeline (UTC)</h2>")
         for e in result["timeline"]:
             body.append(f"<p>{esc(e['timestamp_utc'] or 'Unknown time')} · {esc(e['phase4_id'])} · "
-                        f"{esc(e['source'])} · {esc(e['evidence_path'])}<br>{esc(e['detail'])}</p>")
+                        f"{esc(e['source'])} · {esc(e['evidence_path'])}<br>{esc(e['detail'])}<br>"
+                        f"{esc(e['activity'])} · {esc(e['activity_reason'])} {esc(', '.join(e['supporting_refs']))}</p>")
     elif len(result["findings"]) > len(findings):
         body.append("<p>The full report includes all findings.</p>")
     return ("<!doctype html><html><head><meta charset='utf-8'><style>"
@@ -122,7 +154,7 @@ def export_report(case, result, path, kind):
                 raise OSError("Could not write PDF.")
     elif kind == "csv":
         with open(path, "w", encoding="utf-8-sig", newline="") as stream:
-            cols = ["severity", "technique_id", "technique", "basis", "event_ref", "timestamp_utc", "source"]
+            cols = ["activity", "activity_reason", "severity", "technique_id", "technique", "basis", "event_ref", "timestamp_utc", "source"]
             writer = csv.DictWriter(stream, fieldnames=cols, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(result["findings"])

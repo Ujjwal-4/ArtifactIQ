@@ -1,0 +1,78 @@
+[
+  {
+    "type": "File download",
+    "saved_to": "C:\\Downloads\\ExampleInstaller.exe",
+    "detail": "Routine installer download",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:00Z"
+  },
+  {
+    "type": "Process created",
+    "Image": "C:\\Downloads\\ExampleInstaller.exe",
+    "detail": "Routine installer launch",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:01Z"
+  },
+  {
+    "type": "Process created",
+    "event_id": 1,
+    "Image": "powershell.exe",
+    "ParentImage": "WINWORD.EXE",
+    "detail": "Synthetic Office application started PowerShell",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:02Z",
+    "provider": "Sysmon",
+    "ProcessGuid": "9a85a41c-6921-4f72-ac41-53da5fb6572a"
+  },
+  {
+    "type": "DNS query",
+    "event_id": 22,
+    "QueryName": "lab.example",
+    "detail": "DNS query for lab.example",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:03Z",
+    "provider": "Sysmon",
+    "ProcessGuid": "9a85a41c-6921-4f72-ac41-53da5fb6572a"
+  },
+  {
+    "type": "Network connection",
+    "event_id": 3,
+    "DestinationIp": "192.0.2.10",
+    "detail": "Connection to documentation address",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:04Z",
+    "provider": "Sysmon",
+    "ProcessGuid": "9a85a41c-6921-4f72-ac41-53da5fb6572a"
+  },
+  {
+    "type": "File created",
+    "event_id": 11,
+    "TargetFilename": "C:\\Temp\\lab.txt",
+    "detail": "Created lab.txt",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:05Z",
+    "provider": "Sysmon",
+    "ProcessGuid": "9a85a41c-6921-4f72-ac41-53da5fb6572a"
+  },
+  {
+    "type": "Process created",
+    "event_id": 1,
+    "Image": "example.exe",
+    "ParentProcessGuid": "9a85a41c-6921-4f72-ac41-53da5fb6572a",
+    "detail": "Child process example.exe",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:06Z",
+    "provider": "Sysmon",
+    "ProcessGuid": "81dd41de-36ce-46bb-a76f-830a8f83b685"
+  },
+  {
+    "type": "Registry value set",
+    "event_id": 13,
+    "TargetObject": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Training",
+    "detail": "Synthetic startup entry",
+    "host": "demo-pc",
+    "timestamp": "2026-01-17T09:00:07Z",
+    "provider": "Sysmon",
+    "ProcessGuid": "9a85a41c-6921-4f72-ac41-53da5fb6572a"
+  }
+]

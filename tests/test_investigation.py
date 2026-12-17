@@ -74,7 +74,10 @@ class InvestigationTest(unittest.TestCase):
             self.assertTrue(self.win.grab().save(str(Path(folder) / (name + ".png"))))
 
     def tearDown(self):
+        from PySide6.QtCore import QEvent
         self.win.close()
+        self.win.deleteLater()
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
         self.app.processEvents()
         self.case.close_connection()
         self.temp.cleanup()
@@ -114,8 +117,11 @@ class InvestigationTest(unittest.TestCase):
         self.win.select_node("branches")
         self.assertEqual(branches.state.currentText(), "Inconclusive")
         self.assertEqual(branches.notes.toPlainText(), "Awaiting authentication records.")
+        self.win.select_node("login_activity")
+        self.assertEqual(self.win.timeline.model.rowCount(), 2)
         self.win.a_timeline.trigger()
         timeline = self.win.timeline
+        self.assertEqual(timeline.kind.currentText(), "All events")
         timeline.kind.setCurrentText("Unknown time")
         self.assertEqual(timeline.model.rowCount(), 1)
         timeline.kind.setCurrentText("Artifacts only")
@@ -145,6 +151,34 @@ class InvestigationTest(unittest.TestCase):
         self.win.close_case()
         reopened.close_connection()
 
+    def test_setupapi_local_time_and_priority(self):
+        from artifactiq.core.reports import report_html
+        path = self.root / "setupapi.dev.log"
+        path.write_text(">>>  [Device Install - USBSTOR\\Disk\\TEST]\n"
+                        ">>>  Section start 2026/12/14 11:32:10.100\n")
+        sid = self.case.add_source("file", "USB", str(path))
+        ingest_source(self.case, sid, False)
+        run_modules(self.case, EvidenceReader(), sid)
+        self.win.timeline.set_case(self.case)
+        self.win.refresh_tree()
+        self.win.select_node("artifacts", category="USB Devices")
+        page = self.win.artifacts
+        self.assertIn("11:32:10 local", page.model.index(0, 0).data())
+        page.open_usb.click()
+        t = self.win.timeline
+        self.assertIs(self.win.pages.currentWidget(), t)
+        self.assertEqual(t.model.rowCount(), 1)
+        self.assertEqual(t.model.index(0, 0).data(), "2026-12-14 11:32:10 local")
+        self.assertTrue(t.hist.isHidden())
+        t.view.selectRow(0)
+        self.assertIn("UTC offset unknown", self.win.detail.meta_view.toPlainText())
+        t.reset_filters()
+        self.assertGreater(t.model.rowCount(), 1)
+        result = self.win.investigation()
+        risk = result["risk"]
+        self.assertEqual(sum(r["points"] for r in risk["contributions"]), risk["points"])
+        self.assertIn("Score breakdown", report_html(self.case, result))
+
     def test_empty_cancel_and_altered_source(self):
         for key in ("graph", "branches", "predictions", "report", "timeline"):
             self.win.select_node(key)
@@ -160,10 +194,14 @@ class InvestigationTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows acquisition")
     def test_targeted_acquisition(self):
-        logs = self.root / "Windows/System32/winevt/Logs"
-        logs.mkdir(parents=True)
-        (logs / "Security.evtx").write_bytes(b"test acquisition bytes")
-        with patch.dict(os.environ, SystemRoot=str(self.root / "Windows")):
+        from contextlib import nullcontext
+        def export(channel, destination, query):
+            self.assertEqual(channel, "Security")
+            self.assertIn("4625", query)
+            destination.write_bytes(b"test acquisition bytes")
+
+        with patch("artifactiq.forensics.acquisition.export_events", side_effect=export), \
+             patch("artifactiq.forensics.acquisition.native_events", return_value=nullcontext((1, []))):
             sid = acquire(self.case, "Login activity", lambda _: None, lambda: False)
         self.assertEqual(len(self.case.rows("SELECT id FROM files WHERE source_id=? AND sha256 IS NOT NULL", (sid,))), 1)
         self.assertIn("0 failed", verify_evidence(self.case, lambda _: None, lambda: False))
@@ -187,6 +225,9 @@ class InvestigationTest(unittest.TestCase):
         self.assertEqual(ids, [r[0] for r in self.case.rows("SELECT id FROM artifacts ORDER BY id")])
         self.win.refresh_tree()
         self.win.select_node("branches")
+        # Priority order depends on context. Review the authentication branch.
+        page = self.win.branches
+        page.list.setCurrentRow(next(i for i, b in enumerate(page.branches) if b["technique_id"] == "T1110"))
         self.win.branches.state.setCurrentText("Dismissed")
         self.win.branches.notes.setPlainText("Known account.")
         self.win.branches.save.click()
@@ -197,6 +238,9 @@ class InvestigationTest(unittest.TestCase):
         run_modules(self.case, EvidenceReader(), sid)
         self.win.refresh_tree()
         self.win.select_node("branches")
+        # Priority order depends on context. Review the authentication branch.
+        page = self.win.branches
+        page.list.setCurrentRow(next(i for i, b in enumerate(page.branches) if b["technique_id"] == "T1110"))
         self.assertEqual(self.win.branches.state.currentText(), "Open")
         self.assertEqual(self.win.branches.notes.toPlainText(), "Known account.")
         self.assertIn("Supporting evidence changed", self.win.branches.description.toPlainText())

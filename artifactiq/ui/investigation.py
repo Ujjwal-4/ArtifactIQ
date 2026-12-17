@@ -1,8 +1,10 @@
 """Native case investigation views for the desktop workbench."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 import os
 
-from PySide6.QtCore import Qt, Signal
+from .theme import screen_html
+from .widgets import ScrollCombo, tip
+from PySide6.QtCore import QAbstractListModel, QModelIndex, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QGraphicsScene,
                                QGraphicsView, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -11,6 +13,8 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QGraphicsScene,
 
 from ..core.reports import esc, export_report, report_html, save_review
 from ..forensics.explanation import explain_case
+from ..forensics.branch_evidence import group_records, facts, guidance
+from ..forensics.activity import POINTS
 
 
 def heading(layout, title, description):
@@ -41,6 +45,39 @@ class GraphCanvas(QGraphicsView):
             self.fitInView(self.sceneRect(), Qt.KeepAspectRatio)
 
 
+class NodeList(QAbstractListModel):
+    """Keep the entire filtered index accessible and format only visible rows."""
+    def __init__(self, page):
+        super().__init__(page)
+        self.page = page
+        self.keys = []
+
+    def reset_keys(self, keys):
+        self.beginResetModel()
+        self.keys = keys
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.keys)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid() or index.row() >= len(self.keys):
+            return None
+        key = self.keys[index.row()]
+        if role == Qt.UserRole:
+            return key
+        if role in (Qt.DisplayRole, Qt.ToolTipRole, Qt.EditRole):
+            node = self.page.nodes[key]
+            if role == Qt.ToolTipRole:
+                return tip(f"{node['label']}\n{key} · {node.get('timestamp') or ''}")
+            suffix = ""
+            if node["kind"] == "event":
+                suffix = f" · {key.split(':')[-1]} · {node.get('timestamp') or 'Time unknown'}"
+            elif node["kind"] in ("source", "path"):
+                suffix = " · Source #" + key.split(":")[1]
+            return f"{node['kind'].title()} · {node['label']}{suffix} ({len(self.page.links[key])})"
+
+
 class GraphPage(QWidget):
     inspect = Signal(int)
     PAGE = 8
@@ -51,9 +88,16 @@ class GraphPage(QWidget):
         heading(layout, "Event graph", "Choose an entity or event to see its direct connections. Double-click a node to follow it.")
         row = QHBoxLayout()
         self.search = QLineEdit(placeholderText="Find a user, host, device, path or event…")
-        self.pick = QComboBox()
+        self.pick = ScrollCombo()
         self.pick.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.pick.setMinimumContentsLength(14)
+        self.search.setClearButtonEnabled(True)
+        self.category = ScrollCombo()
+        self.category.setMinimumContentsLength(16)
+        self.node_model = NodeList(self)
+        self.pick.setModel(self.node_model)
+        self.category.currentIndexChanged.connect(self.filter)
+        row.addWidget(self.category)
         row.addWidget(self.search, 1)
         row.addWidget(self.pick, 2)
         layout.addLayout(row)
@@ -90,29 +134,31 @@ class GraphPage(QWidget):
             relation = edge["relation"]
             self.links[a].append((b, "Recorded in" if relation == "observed_in" else "Later event"))
             self.links[b].append((a, "Mentions" if relation == "observed_in" else "Earlier event"))
+        self.category.blockSignals(True)
+        self.category.clear()
+        self.category.addItem(f"All nodes ({len(self.nodes):,})", "")
+        for kind, count in sorted(Counter(n["kind"] for n in self.nodes.values()).items()):
+            self.category.addItem(f"{kind.title()} ({count:,})", kind)
+        self.category.blockSignals(False)
         self.search.clear()
         self.filter()
 
     def filter(self):
-        term = self.search.text().casefold()
+        term = self.search.text().strip().casefold()
+        kind = self.category.currentData()
+        keys = [k for k, n in self.nodes.items() if (not kind or n["kind"] == kind)
+                and (not term or term in k.casefold() or term in n["label"].casefold())]
         self.pick.blockSignals(True)
-        self.pick.clear()
-        for node in self.nodes.values():
-            if term and term not in (node["id"] + node["label"]).casefold():
-                continue
-            if self.pick.count() >= 500:
-                break
-            self.pick.addItem(f"{node['kind'].title()} · {node['label']}  ({len(self.links[node['id']])})", node["id"])
+        self.node_model.reset_keys(keys)
+        self.pick.setCurrentIndex(0 if keys else -1)
         self.pick.blockSignals(False)
         self.focus_changed()
 
     def focus_node(self, key):
-        index = self.pick.findData(key)
-        if index < 0:
-            node = self.nodes[key]
-            self.pick.addItem(f"{node['kind'].title()} · {node['label']}", key)
-            index = self.pick.count() - 1
-        self.pick.setCurrentIndex(index)
+        if key not in self.node_model.keys:
+            self.category.setCurrentIndex(0)
+            self.search.clear()
+        self.pick.setCurrentIndex(self.node_model.keys.index(key))
 
     def focus_changed(self):
         self.offset = 0
@@ -132,7 +178,7 @@ class GraphPage(QWidget):
         label.setBrush(QColor("white" if focused else "#193c49"))
         label.setPos(x + 7, y + 12)
         for item in (rect, label):
-            item.setToolTip(f"{node['id']}\n{node.get('timestamp') or ''}")
+            item.setToolTip(tip(f"{node['label']}\n{node['id']}\n{node.get('timestamp') or ''}"))
             item.setData(0, key)
 
     def draw(self):
@@ -153,7 +199,9 @@ class GraphPage(QWidget):
             y = 8 + i * 57
             self.scene.addLine(238, mid, 360, y + 23, QPen(QColor("#94a9af")))
             self.card(other, 360, y)
-            self.scene.addSimpleText(relation).setPos(600, y + 11)
+            edge_label = self.scene.addSimpleText(relation)
+            edge_label.setBrush(self.canvas.palette().text())
+            edge_label.setPos(600, y + 11)
         self.card(key, 10, mid - 23, True)
         self.scene.setSceneRect(0, 0, 720, height)
         self.canvas.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
@@ -166,25 +214,37 @@ class BranchPage(QWidget):
     def __init__(self):
         super().__init__()
         layout = QVBoxLayout(self)
-        heading(layout, "Predictive branches", "Rule-based priorities rank the next evidence checks. Select a lead to review its supporting records.")
+        heading(layout, "Predictive branches", "Choose a branch, subject and observation. Notes and review status apply to the whole branch.")
         split = QSplitter()
         self.list = QListWidget()
         self.list.setMinimumWidth(175)
         split.addWidget(self.list)
         pane = QWidget()
         right = QVBoxLayout(pane)
+        self.search = QLineEdit(placeholderText="Filter by subject or host…")
+        self.search.setClearButtonEnabled(True)
+        self.subject = ScrollCombo()
+        controls = QHBoxLayout()
+        controls.addWidget(self.search, 1)
+        controls.addWidget(self.subject, 2)
+        right.addLayout(controls)
         self.description = QTextBrowser()
-        right.addWidget(self.description, 2)
-        self.refs = QComboBox()
+        self.description.setOpenLinks(False)
+        self.description.anchorClicked.connect(self.inspect_link)
+        self.refs = ScrollCombo()
         self.refs.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.inspect_button = QPushButton("Inspect")
         row = QHBoxLayout()
         row.addWidget(self.refs, 1)
         row.addWidget(self.inspect_button)
         right.addLayout(row)
-        self.notes = QPlainTextEdit(placeholderText="Examiner notes")
+        right.addWidget(self.description, 4)
+        self.search.textChanged.connect(self.filter_subjects)
+        self.subject.currentIndexChanged.connect(self.select_subject)
+        self.refs.currentIndexChanged.connect(self.render_record)
+        self.notes = QPlainTextEdit(placeholderText="Examiner notes for this branch")
         right.addWidget(self.notes, 1)
-        self.state = QComboBox()
+        self.state = ScrollCombo()
         self.state.addItems(["Open", "Confirmed", "Dismissed", "Inconclusive"])
         self.save = QPushButton("Save review")
         self.save.setObjectName("primary")
@@ -200,42 +260,143 @@ class BranchPage(QWidget):
         self.save.clicked.connect(self.store)
         self.inspect_button.clicked.connect(lambda: self.inspect.emit(self.refs.currentData()))
         self.branches = []
+        self.groups = []
         self.events = {}
 
     def set_result(self, case, result):
         self.case = case
         self.branches = result["next_steps"]
         self.events = {e["phase4_id"]: e for e in result["timeline"]}
+        self.links = defaultdict(list)
+        for prediction in result.get("predictions", []):
+            for link in prediction["links"]:
+                self.links[link["trigger_id"]].append((prediction, link))
+        self.list.blockSignals(True)
         self.list.clear()
         for b in self.branches:
             self.list.addItem(f"{b['priority_score']}   {b['title']}")
         self.list.setCurrentRow(0)
+        self.list.blockSignals(False)
         self.select(self.list.currentRow())
 
     def select(self, index):
         b = self.branches[index] if 0 <= index < len(self.branches) else None
-        for w in (self.notes, self.state, self.save, self.inspect_button, self.refs):
+        self.branch = b
+        for w in (self.notes, self.state, self.save, self.subject, self.search):
             w.setEnabled(bool(b))
-        self.refs.clear()
         self.notes.setPlainText(b["notes"] if b else "")
-        if not b:
-            self.description.setPlainText("No rule-supported branches. Add evidence and run analysis.")
+        self.search.blockSignals(True)
+        self.search.clear()
+        self.search.blockSignals(False)
+        self.groups = group_records(b, self.events) if b else []
+        self.total = sum(len(g["rows"]) for g in self.groups)
+        if b:
+            self.state.setCurrentText(b["status"])
+            self.strongest = max((self.events[r] for r in b["event_refs"]), key=lambda e: e["activity_level"])
+        self.filter_subjects()
+
+    def filter_subjects(self):
+        term = self.search.text().casefold().strip()
+        self.subject.blockSignals(True)
+        self.subject.clear()
+        for i, g in enumerate(self.groups):
+            label = f"{g['subject']} · {g['host']} · {len(g['rows'])} observations"
+            if not term or term in label.casefold():
+                self.subject.addItem(label, i)
+        self.subject.blockSignals(False)
+        self.select_subject()
+
+    def select_subject(self):
+        index = self.subject.currentData()
+        self.rows = self.groups[index]["rows"] if index is not None else []
+        self.refs.blockSignals(True)
+        self.refs.clear()
+        for copies in self.rows:
+            e = copies[0]
+            stamp = e["timestamp_utc"] or "Unknown time"
+            count = f" · {len(copies)} copies" if len(copies) > 1 else ""
+            self.refs.addItem(f"{stamp} · {e['type']} · {e['phase4_id']}{count}", e["artifact_id"])
+        self.refs.blockSignals(False)
+        self.refs.setEnabled(bool(self.rows))
+        self.inspect_button.setEnabled(bool(self.rows))
+        self.render_record()
+
+    def inspect_link(self, url):
+        ref = url.toString().removeprefix("record:")
+        if ref in self.events:
+            self.inspect.emit(self.events[ref]["artifact_id"])
+
+    def render_record(self):
+        b = self.branch
+        i = self.refs.currentIndex()
+        if i < 0:
+            self.description.setPlainText("No matching subjects." if b else "No rule-supported branches. Add evidence and run analysis.")
             return
-        self.state.setCurrentText(b["status"])
-        self.description.setHtml(f"<h2>{esc(b['title'])}</h2><p>{esc(b['next_step'])}</p>"
-                                 f"<p><b>{esc(b['technique_id'])}</b> · Priority {b['priority_score']}/95 · "
-                                 f"{len(b['event_refs'])} supporting events</p>"
-                                 "<p>Priority starts at 30, adds 15 per matching finding and 10 for a matching event ID, capped at 95.</p>"
-                                 + ("<p>Supporting evidence changed. Review the previous notes.</p>" if b["needs_review"] else ""))
-        for ref in b["event_refs"]:
-            e = self.events[ref]
-            self.refs.addItem(f"{ref} · {e['detail']}", e["artifact_id"])
+        copies = self.rows[i]
+        e = copies[0]
+        g = self.groups[self.subject.currentData()]
+        tid = b["technique_id"]
+        fields = facts(tid, e)
+
+        def anchor(row):
+            ref = esc(row["phase4_id"])
+            return f'<a href="record:{ref}">{ref}</a>'
+
+        def show(text):
+            return esc(text).replace("\\", "\\&#8203;").replace("/", "/&#8203;")
+
+        content = [f"<h2>{show(g['subject'][:180])}</h2>",
+                   f"<p>{esc(g['host'])} · {esc(e['timestamp_utc'] or 'Time unknown')} · {esc(e['type'])}</p>",
+                   f"<p><b>{esc(e['activity'])}</b> · {esc(e['activity_reason'])}</p>"]
+        if b["needs_review"]:
+            content.append("<p>Supporting evidence changed. Review the previous notes.</p>")
+        details = "".join(f"<tr><td><b>{esc(k)}</b></td><td>{show(v[:650])}"
+                          + ("… (Inspect for full text)" if len(v)>650 else "") + "</td></tr>"
+                          for k,v in fields.items() if v)
+        if details:
+            content.append(f"<table cellpadding='3'>{details}</table>")
+        else:
+            content.append(f"<p>{show(e['detail'][:650])}</p>")
+        changes = []
+        prior = next((row[0] for row in self.rows[i+1:] if row[0]["timestamp_epoch"] is not None
+                      and e["timestamp_epoch"] is not None and row[0]["timestamp_epoch"] < e["timestamp_epoch"]), None)
+        if prior:
+            old = facts(tid, prior)
+            changes = [k for k,v in fields.items() if v and old[k] and old[k] != v]
+            comparison = "; ".join(f"{esc(k)} was {show(old[k][:160])}" for k in changes)
+            content.append(f"<p><b>Previous observation</b> · {anchor(prior)} · {esc(prior['timestamp_utc'])}<br>"
+                           + (comparison or "No differences in the fields recorded on both observations.") + "</p>")
+        later_row = next((self.rows[j][0] for j in range(i-1,-1,-1)
+                          if e["timestamp_epoch"] is not None and self.rows[j][0]["timestamp_epoch"] > e["timestamp_epoch"]), None)
+        if later_row:
+            content.append(f"<p><b>Next recorded observation for this subject</b> · {anchor(later_row)} · "
+                           f"{esc(later_row['timestamp_utc'])}<br>{show(later_row['detail'][:220])}</p>")
+        content.append(f"<h3>Next check</h3><p>{show(guidance(b,e,fields,changes))}</p>")
+        for prediction, link in self.links[e["artifact_id"]]:
+            content.append(f"<p><b>{esc(prediction['category'])} · {esc(link['status'])}</b> · "
+                           f"{prediction['minutes']} min<br>{esc(link['reason'])}</p>")
+            for check in link.get("checks") or [link]:
+                if check["match_id"] is not None:
+                    later = self.events[f"artifact-{check['match_id']}"]
+                    content.append(f"<p>{esc(check.get('title',later['type']))} · +{check['elapsed']:g}s · "
+                                   f"{anchor(later)} · {show(later['detail'][:180])}</p>")
+        content.append("<h3>Evidence sources</h3>" + "<br>".join(
+            f"{anchor(row)} · Source #{esc(row.get('source_id'))} · {esc(row['source'])} · "
+            f"{show(row.get('evidence_path') or row.get('channel') or '')}" for row in copies))
+        top = self.strongest
+        content.append(f"<h3>{esc(tid)} · Branch priority {b['priority_score']}</h3>"
+                       f"<p>Highest activity tier · {esc(top['activity'])} ({anchor(top)}). "
+                       f"Repeated records add no points. This selection scores {POINTS[e['activity_level']]}.</p>"
+                       f"<p>{len(self.groups):,} subjects · {self.total:,} distinct observations · "
+                       f"{len(b['event_refs']):,} original records</p>")
+        self.description.setHtml("".join(content))
+        self.description.verticalScrollBar().setValue(0)
 
     def store(self):
-        b = self.branches[self.list.currentRow()]
-        save_review(self.case, b, self.state.currentText(), self.notes.toPlainText())
-        self.select(self.list.currentRow())
+        save_review(self.case, self.branch, self.state.currentText(), self.notes.toPlainText())
+        self.render_record()
         self.window().statusBar().showMessage("Branch review saved", 4000)
+
 
 
 class PredictionPage(QWidget):
@@ -244,55 +405,185 @@ class PredictionPage(QWidget):
     def __init__(self):
         super().__init__()
         lay = QVBoxLayout(self)
-        heading(lay, "Activity predictions", "Explore possible follow-up activity and check it against later case evidence.")
-        self.pick = QComboBox()
-        self.pick.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        lay.addWidget(self.pick)
+        heading(lay, "Activity predictions", "Flagged executions appear first. Routine downloads and script launches are excluded. A linked action does not establish intent.")
+        filters = QHBoxLayout()
+        self.category, self.status = ScrollCombo(), ScrollCombo()
+        self.status.setMinimumContentsLength(15)
+        self.category.setMinimumContentsLength(19)
+        self.status.addItems(["All outcomes", "Candidate", "Unverified", "Insufficient data"])
+        self.search = QLineEdit(placeholderText="Search account, file, host or source…")
+        self.search.setClearButtonEnabled(True)
+        filters.addWidget(self.category)
+        filters.addWidget(self.status)
+        filters.addWidget(self.search, 1)
+        lay.addLayout(filters)
+        self.summary = QLabel()
+        self.summary.setObjectName("muted")
+        lay.addWidget(self.summary)
+        split = QSplitter()
+        self.groups = QListWidget()
+        self.groups.setUniformItemSizes(True)
+        self.groups.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
+        self.groups.setTextElideMode(Qt.ElideMiddle)
+        self.groups.setAlternatingRowColors(True)
+        self.groups.setStyleSheet("QListWidget::item { padding: 8px 5px; }")
+        split.addWidget(self.groups)
         self.detail = QTextBrowser()
-        lay.addWidget(self.detail)
+        self.detail.setOpenLinks(False)
+        self.detail.anchorClicked.connect(self.inspect_check)
+        split.addWidget(self.detail)
+        split.setSizes([370, 530])
+        split.setChildrenCollapsible(False)
+        lay.addWidget(split, 1)
         row = QHBoxLayout()
+        self.observation = ScrollCombo()
+        row.addWidget(self.observation, 1)
         self.trigger, self.match = QPushButton("Inspect trigger"), QPushButton("Inspect later record")
-        self.trigger.clicked.connect(lambda: self.inspect.emit(self.current()["trigger_id"]))
-        self.match.clicked.connect(lambda: self.inspect.emit(self.current()["match_id"]))
+        self.trigger.clicked.connect(lambda: self.inspect.emit(self.observation.currentData()["trigger_id"]))
+        self.match.clicked.connect(lambda: self.inspect.emit(self.observation.currentData()["match_id"]))
         row.addWidget(self.trigger)
         row.addWidget(self.match)
-        row.addStretch()
         lay.addLayout(row)
-        self.pick.currentIndexChanged.connect(self.show_scenario)
-        self.records = {}
-
-    def current(self):
-        return self.pick.currentData() or {}
+        self.records, self.scenarios, self.visible = {}, [], []
+        self.category.currentIndexChanged.connect(self.filter)
+        self.status.currentIndexChanged.connect(self.filter)
+        self.search.textChanged.connect(self.filter)
+        self.groups.currentRowChanged.connect(self.select)
+        self.observation.currentIndexChanged.connect(self.show_scenario)
 
     def set_result(self, case, result):
         self.records = {e["artifact_id"]: e for e in result["timeline"]}
-        self.pick.blockSignals(True)
-        self.pick.clear()
-        for p in result["predictions"]:
-            self.pick.addItem(f"{p['title']} · {p['context']}", p)
-        self.pick.blockSignals(False)
+        self.scenarios = result["predictions"]
+        for widget in (self.category, self.status, self.search):
+            widget.blockSignals(True)
+        self.category.clear()
+        self.category.addItem("All categories", "")
+        for kind, count in sorted(Counter(p["category"] for p in self.scenarios).items()):
+            self.category.addItem(f"{kind} ({count:,})", kind)
+        self.status.setCurrentIndex(0)
+        self.search.clear()
+        for widget in (self.category, self.status, self.search):
+            widget.blockSignals(False)
+        self.filter()
+
+    def filter(self):
+        category = self.category.currentData()
+        status = self.status.currentText() if self.status.currentIndex() else ""
+        term = self.search.text().strip().casefold()
+        self.groups.blockSignals(True)
+        self.groups.clear()
+        self.visible = []
+        total = 0
+        for p in self.scenarios:
+            if category and p["category"] != category:
+                continue
+            common = term in (p["category"] + " " + p["title"] + " " + p["subject"]).casefold()
+            links = [link for link in p["links"] if (not status or link["status"] == status)
+                     and (common or term in link["context"].casefold() or term in link["reason"].casefold() or
+                          any(term in check["title"].casefold() for check in link.get("checks", [])) or
+                          term in self.records[link["trigger_id"]]["source"].casefold())]
+            if not links:
+                continue
+            self.visible.append((p, links))
+            total += len(links)
+            subject = p["subject"]
+            label = {"remote_failed": "attempt", "remote_start": "session"}.get(p["rule"], "")
+            self.groups.addItem(f"{p['category']} {label} · {subject}  ({len(links):,})\n"
+                                f"{links[0]['status']} · {p['context']}")
+            self.groups.item(len(self.visible)-1).setToolTip(tip(p["subject"]))
+        self.summary.setText(f"{len(self.visible):,} groups · {total:,} trigger records · Repeated observations are grouped")
+        self.groups.blockSignals(False)
+        if self.visible:
+            self.groups.setCurrentRow(0)
+        else:
+            self.select(-1)
+
+    def select(self, index):
+        self.observation.blockSignals(True)
+        self.observation.clear()
+        if index >= 0:
+            p, links = self.visible[index]
+            for link in links:
+                e = self.records[link["trigger_id"]]
+                self.observation.addItem(f"{link['status']} · artifact-{link['trigger_id']} · "
+                                         f"{e['timestamp_utc'] or 'Unknown time'} · {link['context']}", link)
+        self.observation.blockSignals(False)
         self.show_scenario()
 
+    def inspect_check(self, url):
+        link = self.observation.currentData()
+        if url.toString() == "session:next" and link and link["match_id"] is not None:
+            aid = link["match_id"]
+            self.category.setCurrentIndex(0)
+            self.status.setCurrentIndex(0)
+            self.search.clear()
+            for i, (group, links) in enumerate(self.visible):
+                if group["rule"] == "remote_start":
+                    for j, item in enumerate(links):
+                        if item["trigger_id"] == aid:
+                            self.groups.setCurrentRow(i)
+                            self.observation.setCurrentIndex(j)
+                            return
+        for check in (link or {}).get("checks", []):
+            aid = check["match_id"]
+            if aid is not None and url.toString() == f"artifact:{aid}":
+                self.inspect.emit(aid)
+                break
+
+    def followups(self, link):
+        if not link.get("checks"):
+            return ""
+        from ..forensics.remote_predictions import MIN_HISTORY
+        n = link.get("history", 0)
+        ranked = n >= MIN_HISTORY
+        intro = (f"Ranked by first recorded action in {n} earlier sessions on this host of the same type. "
+                 "Ties and sessions without matches stay in the denominator. These counts depend on log coverage."
+                 if ranked else f"Only {n} earlier sessions with elapsed review windows. "
+                 f"Checks are unranked until {MIN_HISTORY} are available.")
+        if "history" not in link:
+            intro = "Check these possible actions against process telemetry. The list is unranked."
+        html = f"<h3>Possible next activities</h3><p>{intro}</p>"
+        for check in link["checks"]:
+            title = esc(check["title"])
+            if ranked:
+                title += f" · first in {check['first']}/{n}"
+            aid = check["match_id"]
+            outcome = "Insufficient data" if link["status"] == "Insufficient data" else "Unverified"
+            if aid is not None:
+                outcome = f'<a href="artifact:{aid}">Inspect artifact-{aid}</a> · +{check["elapsed"]:g} s'
+                if check.get("method"):
+                    outcome += " · " + esc(check["method"])
+            html += f"<p><b>{title}</b> · {outcome}<br>{esc(check['advice'])}</p>"
+        return html
+
     def show_scenario(self):
-        p = self.current()
-        self.trigger.setEnabled(bool(p))
-        self.match.setEnabled(bool(p.get("match_id")))
-        if not p:
-            self.detail.setPlainText("No prediction rule matched the parsed events.")
+        link = self.observation.currentData()
+        self.trigger.setEnabled(bool(link))
+        self.match.setEnabled(bool(link and link["match_id"] is not None))
+        if not link:
+            self.detail.setPlainText("No groups match these filters." if self.scenarios else
+                                     "No qualifying triggers found. Routine downloads and script launches are excluded. Check log coverage.")
             return
+        p, _ = self.visible[self.groups.currentRow()]
         def record(key):
-            e = self.records[p[key]]
+            e = self.records[link[key]]
             return (f"<p>artifact-{e['artifact_id']} · {esc(e['timestamp_utc'] or 'Unknown time')} · "
                     f"{esc(e['source'])}<br>{esc(e['detail'])}</p>")
-        self.detail.setHtml(f"<h2>{esc(p['title'])}</h2><h3>Observed trigger</h3>" + record("trigger_id")
-                            + f"<p>{p['count']} triggering record(s) in this group.</p><h3>Possible next activity</h3>"
-                            + f"<p>{esc(p['advice'])}</p><p>The rule looks one hour ahead, within the same host "
-                              "or evidence source when the host is unknown.</p>"
-                            + ("<h3>Candidate follow-up in evidence</h3>" + record("match_id") if p["match_id"]
-                               else "<h3>Unverified hypothesis</h3><p>No matching later record in the search window.</p>"))
+        follow = ("<p>No qualifying later event was found in the available records. Coverage may be incomplete.</p>"
+                  if link["status"] == "Unverified" else "<p>The available fields cannot establish a link.</p>")
+        if link["match_id"] is not None:
+            follow = f"<h3>Candidate · {link['elapsed']:g} seconds later</h3>" + record("match_id")
+            if p["rule"] == "remote_failed":
+                follow += '<p><a href="session:next">Review what followed this SSH login →</a></p>'
+        self.detail.setHtml(f"<h2>{esc(p['title'])}</h2><p>{esc(p['subject'])}</p>"
+                            f"<p><b>{esc(link['status'])}</b> · {p['minutes']} minute window<br>"
+                            f"{esc(link['reason'])}</p><h3>Observed trigger</h3>" + record("trigger_id") + follow
+                            + self.followups(link) + f"<h3>What to check</h3><p>{esc(p['advice'])}</p>"
+                            f"<p>Group total · {p['count']:,} triggers · {p['matched']:,} distinct later records</p>")
 
 
 class ReportPage(QWidget):
+    inspect = Signal(int)
     FORMATS = [("HTML report", "html"), ("PDF report", "pdf"), ("Full analysis JSON", "json"),
                ("Findings CSV", "csv"), ("Evidence manifest JSON", "manifest"), ("Custody JSON", "custody")]
 
@@ -300,14 +591,39 @@ class ReportPage(QWidget):
         super().__init__()
         lay = QVBoxLayout(self)
         heading(lay, "Triage & reports", "Review the case findings, risk calculation and investigator decisions.")
+        controls = QHBoxLayout()
+        self.level = ScrollCombo()
+        self.level.setMinimumContentsLength(29)
+        self.level.currentIndexChanged.connect(self.filter_activity)
+        self.previous = QPushButton("Previous")
+        self.following = QPushButton("Next")
+        self.previous.clicked.connect(lambda: self.show_activity(self.index - 1))
+        self.following.clicked.connect(lambda: self.show_activity(self.index + 1))
+        self.position = QLabel()
+        self.evidence = ScrollCombo()
+        self.open_record = QPushButton("Inspect record")
+        self.open_record.clicked.connect(lambda: self.inspect.emit(self.evidence.currentData()))
+        for widget in (self.level, self.previous, self.position, self.following, self.evidence, self.open_record):
+            controls.addWidget(widget)
+        controls.addStretch()
+        lay.addLayout(controls)
+        self.reason = QLabel()
+        self.reason.setWordWrap(True)
+        self.reason.setTextFormat(Qt.PlainText)
+        lay.addWidget(self.reason)
         self.text = QTextBrowser()
         lay.addWidget(self.text)
         row = QHBoxLayout()
         self.remote = QPushButton("Explain with configured AI…")
         self.remote.clicked.connect(self.explain)
         row.addWidget(self.remote)
+        from .brief import start
+        self.assessment = QPushButton("AI report PDF…")
+        self.assessment.clicked.connect(lambda: start(self))
+        row.addWidget(self.assessment)
         row.addStretch()
-        self.formats = QComboBox()
+        self.formats = ScrollCombo()
+        self.formats.setMinimumContentsLength(20)
         for label, kind in self.FORMATS:
             self.formats.addItem(label, kind)
         self.export = QPushButton("Export…")
@@ -319,10 +635,46 @@ class ReportPage(QWidget):
 
     def set_result(self, case, result):
         self.case, self.result = case, result
-        self.text.setHtml(report_html(case, result))
+        self.level.blockSignals(True)
+        self.level.clear()
+        for level, count in reversed(result["risk"]["counts"].items()):
+            self.level.addItem(f"{level} ({count:,})", level)
+        self.level.setCurrentIndex(max(0, self.level.findData(result["risk"]["label"])))
+        self.level.blockSignals(False)
+        self.filter_activity()
+        self.report_content = report_html(case, result)
+        self.refresh_colors()
         configured = all(os.getenv(k) for k in ("ARTIFACTIQ_AI_BASE_URL", "ARTIFACTIQ_AI_API_KEY", "ARTIFACTIQ_AI_MODEL"))
         self.remote.setEnabled(bool(configured and result["event_count"]))
         self.remote.setToolTip("Set ARTIFACTIQ_AI_BASE_URL, ARTIFACTIQ_AI_API_KEY and ARTIFACTIQ_AI_MODEL to use this option.")
+
+    def filter_activity(self):
+        level = self.level.currentData()
+        self.matches = [e for e in self.result["timeline"] if e["activity"] == level]
+        self.show_activity(0)
+
+    def show_activity(self, index):
+        self.index = index
+        self.previous.setEnabled(index > 0)
+        self.following.setEnabled(index + 1 < len(self.matches))
+        self.evidence.clear()
+        self.open_record.setEnabled(bool(self.matches))
+        self.position.setText(f"{index + 1:,} of {len(self.matches):,}" if self.matches else "0 records")
+        if not self.matches:
+            self.reason.setText("No records in this category.")
+            return
+        event = self.matches[index]
+        self.reason.setText(f"{event['timestamp_utc'] or 'Unknown UTC time'} · {event['activity_rule']} · "
+                            f"{event['activity_reason']}")
+        for ref in (event["phase4_id"], *event["supporting_refs"]):
+            self.evidence.addItem(ref, int(ref.split("-")[1]))
+
+    def refresh_colors(self):
+        if hasattr(self, "report_content"):
+            bar = self.text.verticalScrollBar()
+            pos = bar.value()
+            self.text.setHtml(screen_html(self.report_content))
+            bar.setValue(pos)
 
     def explain(self):
         if QMessageBox.question(self, "Remote explanation", "Send the case name, derived findings and suggested checks to the configured AI provider?") != QMessageBox.Yes:
@@ -331,7 +683,9 @@ class ReportPage(QWidget):
             if error:
                 QMessageBox.warning(self, "Remote explanation", error)
                 return
-            self.text.append("<h2>Provider explanation</h2><p>" + esc(answer["remote_explanation"]) + "</p>")
+            addition = "<h2>Provider explanation</h2><p>" + esc(answer["remote_explanation"]) + "</p>"
+            self.report_content = self.report_content.replace("</body>", addition + "</body>")
+            self.refresh_colors()
             self.case.log("Requested remote explanation", answer["remote_provider_model"])
         self.window()._start_job("Requesting explanation", lambda p, c: explain_case(self.case.name, self.result, use_remote=True), finished)
 

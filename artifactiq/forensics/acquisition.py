@@ -6,33 +6,78 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from .event_reader import LOGIN_QUERY, export_events, native_events
 from .fsimage import Cancelled, EvidenceReader
 from .ingest import hash_file, ingest_source
+from .live_registry import capture_registry
 from .volatile import RAM_CAPTURE, RAM_IMPORT, SNAPSHOTS, collect
 
-CAPABILITIES = (*SNAPSHOTS, "Windows event logs", "Login activity", "Registry", "USB history", "Browser history", "File metadata")
+CHANNELS = {
+    "Windows event logs": ("Application", "System", "Security", "Microsoft-Windows-PowerShell/Operational"),
+    "Sysmon logs": ("Microsoft-Windows-Sysmon/Operational",),
+    "Login activity": ("Security",),
+}
+CAPABILITIES = (*SNAPSHOTS, *CHANNELS, "Registry", "USB history", "Browser history", "File metadata")
 
 
 def candidates(capability):
     windows = Path(os.environ.get("SystemRoot", r"C:\Windows"))
     logs = windows / "System32/winevt/Logs"
-    if capability == "Windows event logs":
-        for name in ("Application", "System", "Security", "Microsoft-Windows-PowerShell%4Operational"):
-            yield logs / (name + ".evtx"), Path("eventlogs") / (name + ".evtx")
-    elif capability == "Login activity":
-        yield logs / "Security.evtx", Path("eventlogs/Security.evtx")
+    if capability in CHANNELS:
+        for channel in CHANNELS[capability]:
+            name = channel.replace("/", "%4") + ".evtx"
+            yield logs / name, Path("eventlogs") / name
     elif capability == "USB history":
         yield windows / "INF/setupapi.dev.log", Path("USB/setupapi.dev.log")
-        yield windows / "System32/config/SYSTEM", Path("config/SYSTEM")
-    elif capability == "Registry":
-        for name in ("SYSTEM", "SOFTWARE"):
-            yield windows / "System32/config" / name, Path("config") / name
     elif capability == "Browser history":
         local = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
         for browser, subdir in (("Chrome", "Google/Chrome"), ("Edge", "Microsoft/Edge"), ("Brave", "BraveSoftware/Brave-Browser")):
             root = local / subdir / "User Data"
             for profile in [root / "Default", *root.glob("Profile *")]:
                 yield profile / "History", Path(browser) / profile.name / "History"
+
+
+def _export_channel(src, dest, scope, record, progress, cancel):
+    channel = src.stem.replace("%4", "/")
+    query = LOGIN_QUERY if scope == "Login activity" else "*"
+    record.update(source=channel, method="EvtExportLog", query=query)
+    partial = dest.with_suffix(".partial.evtx")
+    try:
+        export_events(channel, partial, query)
+        if cancel():
+            raise Cancelled()
+        with native_events(partial, cancel) as (count, _):
+            record["records"] = count
+        if not count:
+            record.update(status="empty", error="No matching events were returned by this channel.")
+            return
+        progress(f"Verifying {channel} · {count:,} events…")
+        digest = hash_file(partial, cancel=cancel)
+        partial.rename(dest)
+        record.update(status="acquired", sha256=digest)
+    except Cancelled:
+        record.update(status="cancelled")
+        raise
+    except OSError as exc:
+        code = getattr(exc, "winerror", None)
+        if code == 15007:
+            message = "Channel unavailable on this computer."
+            if scope == "Sysmon logs":
+                message = ("Windows could not find the Sysmon Operational channel. Check whether Sysmon "
+                           "is installed or import a saved Sysmon EVTX via Add Data Source.")
+        elif isinstance(exc, PermissionError) or code == 5:
+            message = ("Access denied. Check Windows log permissions and the case folder. "
+                       "Use an authorized administrator account or import an exported EVTX file.")
+        else:
+            message = str(exc)
+        record.update(status="unavailable", error=message, winerror=code, diagnostic=str(exc))
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def acquisition_issues(manifest):
+    return [f"{r.get('source') or r.get('capability')}: {r.get('warning') or r.get('error', 'Unavailable')}"
+            for r in manifest if r.get("warning") or r.get("status") != "acquired"]
 
 
 def capture_metadata(case, root, cancel):
@@ -89,6 +134,14 @@ def acquire(case, capability, progress, cancel, selected=None):
             if scope == "File metadata":
                 manifest.append(capture_metadata(case, root, cancel))
                 continue
+            if scope == "Registry" or (scope == "USB history" and "Registry" not in scopes):
+                try:
+                    manifest.append(capture_registry(root, scope == "USB history", progress, cancel))
+                except Cancelled:
+                    manifest.append(dict(capability=scope, status="cancelled"))
+                    raise
+                except OSError as exc:
+                    manifest.append(dict(capability=scope, status="failed", error=str(exc)))
             for src, relative in candidates(scope):
                 if src in seen:
                     continue
@@ -100,6 +153,9 @@ def acquire(case, capability, progress, cancel, selected=None):
                 dest = root / relative
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 progress(f"Collecting {src.name}…")
+                if scope in CHANNELS:
+                    _export_channel(src, dest, scope, record, progress, cancel)
+                    continue
                 partial = dest.with_suffix(dest.suffix + ".partial")
                 try:
                     digest = hashlib.sha256()
@@ -119,7 +175,8 @@ def acquire(case, capability, progress, cancel, selected=None):
         (session / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         case.log("Acquisition session", f"{capability} / {session} / {sum(r.get('status')=='acquired' for r in manifest)} acquired")
     if not any(r.get("status") == "acquired" for r in manifest):
-        raise OSError(f"No selected evidence was available. Details: {session / 'manifest.json'}")
+        reasons = "\n".join(acquisition_issues(manifest)) or "No matching sources were found."
+        raise OSError(f"{capability} could not be collected.\n\n{reasons}\n\nManifest: {session / 'manifest.json'}")
     sid = case.add_source("folder", f"Acquisition · {capability}", str(root))
     ingest_source(case, sid, False, progress, cancel)
     for record in manifest:

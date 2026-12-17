@@ -5,16 +5,20 @@ copy, and emits artifacts. Extracted copies are hashed and the hashes saved.
 """
 from __future__ import annotations
 
-import hashlib
 import csv
+import hashlib
 import json
 import re
-import tempfile
 import sqlite3
+import tempfile
+import time
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .event_reader import readers
 from .fsimage import Cancelled
 from .investigation import _parse_time
 from ..core.case import CaseError
@@ -23,30 +27,88 @@ from .mitre import TECHNIQUES, tag
 _NS = {"e": "http://schemas.microsoft.com/win/2004/08/events/event"}
 
 
+@dataclass(frozen=True)
+class EventProgress:
+    label: str
+    done: int
+    total: int
+    elapsed: float
+
+    @property
+    def percent(self):
+        return 100 * self.done // self.total if self.total else 100
+
+    def text(self):
+        left = self.total - self.done
+        eta = "calculating…"
+        if not left:
+            eta = "complete"
+        elif self.done and self.elapsed >= 0.5:
+            seconds = max(1, round(self.elapsed * left / self.done))
+            eta = f"~{seconds // 60}m {seconds % 60:02d}s"
+        return (f"{self.label}\n{self.percent}% of file   ·   {self.done:,} / {self.total:,} events processed"
+                f"   ·   {left:,} remaining\nFile ETA: {eta}")
+
+
+# Bump when parser output or tagging rules change.
+PARSER_VERSION = 1
+
+
+def _signature(f, digest):
+    version = [PARSER_VERSION, 2] if "sysmon" in f["name"].lower() else PARSER_VERSION
+    return json.dumps([version, f["path"], f["name"], f["ext"], digest])
+
+
 class Ctx:
-    def __init__(self, case, reader, source, workdir, cancel):
+    def __init__(self, case, reader, source, workdir, cancel, progress, label, cached):
         self.case, self.reader, self.source, self.workdir, self.cancel = case, reader, source, workdir, cancel
+        self.progress, self.label, self.cached = progress, label, cached
         self.out, self.notes = [], []
+        self.reused, self.parsed = {}, {}
         workdir.mkdir(parents=True, exist_ok=True)
 
     def files(self, where, params=()):
-        return self.case.rows(
-            f"SELECT * FROM files WHERE source_id=? AND is_dir=0 AND deleted=0 AND ({where})",
+        files = self.case.rows(
+            f"SELECT * FROM files WHERE source_id=? AND is_dir=0 AND deleted=0 AND ({where}) ORDER BY id",
             (self.source["id"], *params))
+        for index, f in enumerate(files, 1):
+            if self.cancel():
+                raise Cancelled()
+            self.file_label = f"{self.label}\nFile {index}/{len(files)} · {f['name']}"
+            self.progress(self.file_label + "\nVerifying evidence…")
+            key = f["id"]
+            self.digest = None
+            entry = self.cached.get(key)
+            if entry and f["sha256"] and entry[0] == _signature(f, f["sha256"]):
+                self.extract(f, verify_only=True)
+                self.reused[key] = entry
+                self.progress(self.file_label + f"\nVerified unchanged · {entry[1]:,} artifacts reused")
+                continue
+            start, notes = len(self.out), len(self.notes)
+            yield f
+            if self.digest and len(self.notes) == notes:
+                self.parsed[key] = (_signature(f, self.digest), len(self.out) - start)
 
-    def extract(self, f) -> Path:
+    def extract(self, f, verify_only=False) -> Path:
         dest = self.workdir / f"{f['id']}_{re.sub(r'[^A-Za-z0-9._-]', '_', f['name'])}"
         md5, sha = hashlib.md5(), hashlib.sha256()
-        with open(dest, "wb") as out:
+        with (nullcontext() if verify_only else dest.open("wb")) as out:
             for chunk in self.reader.iter_chunks(self.source, f):
                 if self.cancel():
                     raise Cancelled()
-                out.write(chunk)
-                md5.update(chunk)
+                if not verify_only:
+                    out.write(chunk)
+                    md5.update(chunk)
                 sha.update(chunk)
         if self.source["kind"] == "file" and self.source["sha256"] and sha.hexdigest() != self.source["sha256"]:
             raise CaseError(f"SHA-256 mismatch for {f['path']} against the source baseline.")
-        self.case.set_file_hashes(f["id"], md5.hexdigest(), sha.hexdigest())
+        self.digest = sha.hexdigest()
+        if verify_only:
+            if self.digest != f["sha256"]:
+                raise CaseError(f"SHA-256 mismatch for {f['path']}. The recorded baseline has been retained.")
+        else:
+            self.case.set_file_hashes(f["id"], md5.hexdigest(), self.digest)
+            self.progress(self.file_label + "\nParsing…")
         return dest
 
     def add(self, f, module, category, type_, slug, ts, title, details):
@@ -101,7 +163,15 @@ def _evtx_record(xml: str):
     try:
         root = ET.fromstring(xml)
     except ET.ParseError:
-        return None
+        # EvtRender can emit literal control bytes in event data. Show them
+        # as escaped values rather than silently dropping the whole event.
+        escaped = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", lambda m: f"\\x{ord(m[0]):02x}", xml)
+        if escaped == xml:
+            return None
+        try:
+            root = ET.fromstring(escaped)
+        except ET.ParseError:
+            return None
     sysel = root.find("e:System", _NS)
     if sysel is None:
         return None
@@ -126,31 +196,67 @@ def _evtx_record(xml: str):
 
 
 def evtx_module(ctx: Ctx):
-    import Evtx.Evtx as Evtx
     for f in ctx.files("lower(ext)='evtx'"):
         path = ctx.extract(f)
-        try:
-            with Evtx.Evtx(str(path)) as log:
-                for rec in log.records():
-                    if ctx.cancel():
-                        raise Cancelled()
-                    r = _evtx_record(rec.xml())
-                    if not r or not r["eid"]:
-                        continue
-                    slug, label = EVTX.get(r["eid"], ("", f"Event {r['eid']}"))
-                    if "sysmon" in (r["provider"] or "").lower():
-                        label = {"1": "process_created", "3": "network_connection",
-                                 "11": "file_created"}.get(r["eid"], f"Sysmon event {r['eid']}")
-                        slug = ""
-                    _, ts = _parse_time(r["ts"])
-                    details = {**r["data"], "event_id": r["eid"], "log": f["name"], "provider": r["provider"],
-                               "record_id": r["record_id"], "channel": r["channel"],
-                               "original_time": r["ts"], "computer": r["computer"]}
-                    ctx.add(f, "Event logs", "Event Logs", label, slug, ts, _evtx_title(label, r["eid"], r["data"]), details)
-        except Cancelled:
-            raise
-        except Exception as exc:
-            ctx.notes.append(f"{f['name']}: {exc}")
+        start = len(ctx.out)
+        errors = []
+        for reader in readers():
+            try:
+                ctx.progress(ctx.file_label + "\nCounting events…")
+                with reader(path, ctx.cancel) as (total, records):
+                    _consume_events(ctx, f, total, records)
+                break
+            except Cancelled:
+                raise
+            except Exception as exc:
+                # A fallback must never append duplicates to a partial result.
+                del ctx.out[start:]
+                errors.append(f"{reader.__name__}: {exc}")
+                ctx.progress(ctx.file_label + "\nReader failed · checking alternatives…")
+        else:
+            ctx.notes.append(f"{f['name']}: " + " / ".join(errors))
+
+
+def _consume_events(ctx, f, total, records):
+    started = last = time.monotonic()
+    done = skipped = 0
+    ctx.progress(EventProgress(ctx.file_label, 0, total, 0))
+    for xml in records:
+        if ctx.cancel():
+            raise Cancelled()
+        r = _evtx_record(xml)
+        if r and r["eid"]:
+            _add_event(ctx, f, r)
+        else:
+            skipped += 1
+        done += 1
+        now = time.monotonic()
+        if now - last >= 0.2 and done < total:
+            ctx.progress(EventProgress(ctx.file_label, done, total, now - started))
+            last = now
+    if done != total:
+        raise ValueError(f"Expected {total} records, read {done}")
+    if skipped:
+        ctx.notes.append(f"{f['name']}: skipped {skipped} malformed event(s)")
+    ctx.progress(EventProgress(ctx.file_label, done, total, time.monotonic() - started))
+
+
+def _add_event(ctx, f, r):
+    slug, label = EVTX.get(r["eid"], ("", f"Event {r['eid']}"))
+    if "sysmon" in (r["provider"] or "").lower():
+        label = {"1": "process_created", "3": "network_connection",
+                 "5": "Process terminated", "11": "file_created", "12": "Registry object changed",
+                 "13": "Registry value set", "14": "Registry object renamed", "22": "DNS query"}.get(r["eid"], f"Sysmon event {r['eid']}")
+        slug = ""
+    _, ts = _parse_time(r["ts"])
+    details = {**r["data"], "event_id": r["eid"], "log": f["name"], "provider": r["provider"],
+               "record_id": r["record_id"], "channel": r["channel"],
+               "original_time": r["ts"], "computer": r["computer"]}
+    title = _evtx_title(label, r["eid"], r["data"])
+    if "sysmon" in (r["provider"] or "").lower():
+        title = " · ".join(str(x) for x in (label, details.get("Image"), details.get("QueryName"),
+                          details.get("DestinationIp"), details.get("TargetFilename"), details.get("TargetObject")) if x)
+    ctx.add(f, "Event logs", "Event Logs", label, slug, ts, title, details)
 
 
 # ------------------------------------------------------------------ Registry
@@ -286,6 +392,8 @@ def structured_events(ctx):
                     records = (json.loads(line) for line in stream if line.strip())
                 else:
                     records = json.load(stream)
+                registry = (f["name"] == "registry_snapshot.json" and isinstance(records, dict)
+                            and records.get("format") == "ArtifactIQ.Registry.1")
                 if isinstance(records, dict):
                     records = records.get("events", [records])
                 for row in records or []:
@@ -303,7 +411,9 @@ def structured_events(ctx):
                     stamp = row.get("timestamp") or row.get("ts_utc") or row.get("time") or row.get("TimeCreated")
                     _, epoch = _parse_time(stamp)
                     title = str(row.get("detail") or row.get("message") or row.get("description") or kind)
-                    ctx.add(f, "Structured events", str(row.get("category") or "Imported Events"),
+                    if registry:
+                        slug = {"Run key entry": "run_key", "USB storage device": "usb_connected"}.get(kind, "")
+                    ctx.add(f, "Registry" if registry else "Structured events", str(row.get("category") or "Imported Events"),
                             str(kind), slug, epoch, title, row)
         except (ValueError, TypeError, UnicodeError, csv.Error) as exc:
             ctx.notes.append(f"{f['name']}: {exc}")
@@ -339,27 +449,33 @@ MODULES = [("Structured events", structured_events), ("Registry exports", regist
            ("Web history", browser_module), ("USB install log", setupapi_module)]
 
 
-def run_modules(case, reader, source_id: int, progress=None, cancel=lambda: False):
+def run_modules(case, reader, source_id: int, progress=None, cancel=lambda: False, source_label=""):
     progress = progress or (lambda m: None)
     source = case.get_source(source_id)
     artifacts = []
+    cached = case.cached_files(source_id)
+    reused, parsed = {}, {}
     with tempfile.TemporaryDirectory(prefix="artifactiq-") as temp:
         workdir = Path(temp)
-        for name, fn in MODULES:
+        for step, (name, fn) in enumerate(MODULES, 1):
             if cancel():
                 raise Cancelled()
-            progress(f"Analyzing {source['name']}: {name}...")
-            ctx = Ctx(case, reader, source, workdir, cancel)
+            label = f"{source_label}{source['name']}\nStep {step}/{len(MODULES)} · {name}"
+            progress(label)
+            ctx = Ctx(case, reader, source, workdir, cancel, progress, label, cached)
             try:
                 fn(ctx)
-            except (CaseError, Cancelled):
+            except (CaseError, Cancelled, OSError):
                 raise
             except Exception as exc:
                 ctx.notes.append(f"module error: {exc}")
             artifacts.extend(ctx.out)
-            case.log("Analysis module run", f"{source['name']} / {name}: {len(ctx.out)} artifacts"
+            reused.update(ctx.reused)
+            parsed.update(ctx.parsed)
+            case.log("Analysis module run", f"{source['name']} / {name}: {len(ctx.out)} new artifacts, {len(ctx.reused)} files reused"
                      + (f"; notes: {'; '.join(ctx.notes)[:300]}" if ctx.notes else ""))
     if cancel():
         raise Cancelled()
-    case.replace_artifacts(source_id, artifacts)
-    return len(artifacts)
+    progress(f"{source_label}{source['name']}\nSaving results · {len(reused)} files reused")
+    case.replace_artifacts(source_id, artifacts, reused, parsed)
+    return len(artifacts) + sum(count for _, count in reused.values())

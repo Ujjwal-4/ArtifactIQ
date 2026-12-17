@@ -39,8 +39,9 @@ class VolatileTest(unittest.TestCase):
         fixture = self.root / "sample.mem"
         fixture.write_bytes(b"synthetic memory image")
         self.acquire(RAM_IMPORT, fixture)
-        def fake_imager(args, cancel):
+        def fake_imager(args, cancel, **kwargs):
             Path(args[1]).write_bytes(fixture.read_bytes())
+            return 0, b""
         with patch("artifactiq.forensics.volatile.run_command", side_effect=fake_imager):
             self.acquire(RAM_CAPTURE, fixture)
         expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
@@ -51,7 +52,7 @@ class VolatileTest(unittest.TestCase):
     def test_interrupted_capture(self):
         fixture = self.root / "simulated.exe"
         fixture.touch()
-        def interrupt(args, cancel):
+        def interrupt(args, cancel, **kwargs):
             Path(args[1]).write_bytes(b"incomplete")
             raise Cancelled()
         with patch("artifactiq.forensics.volatile.run_command", side_effect=interrupt), self.assertRaises(Cancelled):
@@ -59,6 +60,39 @@ class VolatileTest(unittest.TestCase):
         self.assertFalse(list(self.root.rglob("*.partial")))
         self.assertFalse(self.case.list_sources())
         self.assertEqual(json.loads(next(self.root.rglob("manifest.json")).read_text())[0]["status"], "cancelled")
+
+    def test_mini_completion(self):
+        # Exercise Windows subprocess handling with a harmless stand-in.
+        from artifactiq.forensics.volatile import run_command
+        script = ("import sys,pathlib; pathlib.Path(sys.argv[1]).write_bytes(b'a'*4096); "
+                  "print('copy_memory\\n - start: 0x0\\n - end: 0x1000'); "
+                  "print('98% 0xF00 ..xxx.' + '.'*2000); "
+                  "print('The system time is: 13:49:10\\nDriver Unloaded.'); sys.exit(1)")
+        def simulate(args, cancel, **kwargs):
+            return run_command([sys.executable, "-c", script, args[1]], cancel, **kwargs)
+        with patch("artifactiq.forensics.volatile.run_command", side_effect=simulate):
+            self.acquire(RAM_CAPTURE, sys.executable)
+        item = json.loads(next(self.root.rglob("manifest.json")).read_text())[0]
+        self.assertEqual(item["expected_size_bytes"], 4096)
+        self.assertEqual(item["collector_exit_code"], 1)
+        self.assertIn("unreadable", item["warning"])
+        self.assertEqual(item["sha256"], hashlib.sha256(b'a'*4096).hexdigest())
+        with self.assertRaises(OSError):
+            run_command([sys.executable, "-c", "import sys; sys.exit(1)"], lambda: False)
+
+    def test_invalid_images(self):
+        log = b"copy_memory\n - end: 0x1000\nThe system time is: 13:49:10\nDriver Unloaded."
+        for code, size, output in [(1, 32, log), (0, 32, log), (1, 4096, b"Driver Unloaded."),
+                                   (1, 4096, log + b"\nWriteFile failed"), (2, 4096, log),
+                                   (1, 0, log), (1, 4096, log[:-16])]:
+            def simulate(args, cancel, **kwargs):
+                Path(args[1]).write_bytes(b'a' * size)
+                return code, output
+            with self.subTest(code=code, size=size, log=output), patch(
+                    "artifactiq.forensics.volatile.run_command", side_effect=simulate), self.assertRaises(OSError):
+                self.acquire(RAM_CAPTURE, sys.executable)
+        self.assertFalse(list(self.root.rglob("*.partial")))
+        self.assertFalse(self.case.list_sources())
 
 
 if __name__ == "__main__":

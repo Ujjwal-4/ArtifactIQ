@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import sqlite3
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QThread, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QFont
+from PySide6.QtGui import QIcon, QAction, QBrush, QColor, QFont
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, QLabel, QListWidget,
                                QInputDialog, QMainWindow, QMessageBox, QProgressDialog, QPushButton, QSplitter, QStackedWidget,
                                QStyle, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
@@ -14,17 +15,19 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, 
 from ..core.case import Case, CaseError
 from ..forensics.fsimage import Cancelled, EvidenceReader
 from ..forensics.ingest import ingest_source
-from ..forensics.modules import run_modules
+from ..forensics.modules import EventProgress, run_modules
 from ..core.reports import reviewed_branches
-from ..forensics.acquisition import CAPABILITIES, acquire, verify_evidence
+from ..forensics.acquisition import CAPABILITIES, acquire, acquisition_issues, verify_evidence
 from ..forensics.volatile import RAM_CAPTURE, RAM_IMPORT
 from ..forensics.investigation import analyze_case
 from .investigation import BranchPage, GraphPage, PredictionPage, ReportPage
 from .snapshot_diff import SnapshotPage
 from .detail_panel import DetailPanel
-from .dialogs import AddSourceDialog, NewCaseDialog
+from .dialogs import AcquisitionDialog, AddSourceDialog, NewCaseDialog
 from .pages import ArtifactsPage, CustodyPage, InfoPage, ListingPage, MitrePage, TimelinePage
-from .widgets import fmt_size, fmt_time
+from .memory import MemoryPage
+from .theme import apply_theme, color
+from .widgets import fmt_size, fmt_time, tip
 
 LIST_LIMIT = 50000
 VIEWS = {  # key -> (label, SQL condition, params)
@@ -37,7 +40,7 @@ VIEWS = {  # key -> (label, SQL condition, params)
 
 
 class CaseWorker(QThread):
-    progress = Signal(str)
+    progress = Signal(object)
 
     def __init__(self, job, parent):
         super().__init__(parent)
@@ -65,6 +68,7 @@ class MainWindow(QMainWindow):
         self.case = None
         self.reader = EvidenceReader()
         self.settings = QSettings("ArtifactIQ", "ArtifactIQ")
+        apply_theme(QApplication.instance(), self.settings.value("darkMode", False, type=bool))
         self.dir_items = {}
         self._worker = None
         self._progress = None
@@ -80,7 +84,13 @@ class MainWindow(QMainWindow):
 
     # ---- construction ---------------------------------------------
     def _icon(self, name):
-        return QApplication.style().standardIcon(getattr(QStyle, name))
+        icon = QApplication.style().standardIcon(getattr(QStyle, name))
+        if name == "SP_MediaPlay" and QApplication.instance().property("darkMode"):
+            image = icon.pixmap(32, 32).toImage()
+            image.invertPixels()
+            from PySide6.QtGui import QPixmap
+            return QIcon(QPixmap.fromImage(image))
+        return icon
 
     def _build_actions(self):
         def act(text, icon, slot, shortcut=None):
@@ -100,6 +110,7 @@ class MainWindow(QMainWindow):
         self.a_live = act("Acquire Windows evidence…", "SP_ComputerIcon", self.acquire_live)
         self.a_verify = act("Verify evidence hashes", "SP_DialogApplyButton", self.verify_hashes)
         self.a_note = act("Record custody entry…", "SP_FileDialogNewFolder", self.custody_note)
+        self.a_memory = act("RAM dumps && Volatility", "SP_ComputerIcon", lambda: self.select_node("memory"))
         self.a_graph = act("Event graph", "SP_FileDialogListView", lambda: self.select_node("graph"))
         self.a_branches = act("Predictive branches", "SP_ArrowRight", lambda: self.select_node("branches"))
         self.a_report = act("Triage & reports", "SP_FileIcon", lambda: self.select_node("report"))
@@ -112,11 +123,27 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self.a_exit)
         m = mb.addMenu("&Data Source")
-        m.addActions([self.a_add, self.a_live, self.a_analyze, self.a_verify, self.a_note])
+        m.addActions([self.a_add, self.a_live, self.a_memory, self.a_analyze, self.a_verify, self.a_note])
         m = mb.addMenu("&View")
         m.addActions([self.a_timeline, self.a_graph, self.a_branches, self.a_report, self.a_custody])
+        m.addSeparator()
+        self.a_dark = m.addAction("Dark mode")
+        self.a_dark.setCheckable(True)
+        self.a_dark.setChecked(bool(QApplication.instance().property("darkMode")))
+        self.a_dark.toggled.connect(self.toggle_theme)
         m = mb.addMenu("&Help")
         m.addAction(self.a_about)
+
+    def toggle_theme(self, dark):
+        self.settings.setValue("darkMode", dark)
+        apply_theme(QApplication.instance(), dark)
+        for item in self._iter_items():
+            if item.data(0, Qt.UserRole + 1):
+                item.setForeground(0, QBrush(QColor(color("#b42318"))))
+        self.a_analyze.setIcon(self._icon("SP_MediaPlay"))
+        self.timeline.hist.update()
+        self.graph.draw()
+        self.report.refresh_colors()
 
     def _build_toolbar(self):
         tb = QToolBar("Main")
@@ -136,6 +163,7 @@ class MainWindow(QMainWindow):
 
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
+        self.tree.setTextElideMode(Qt.ElideMiddle)
         self.tree.setMinimumWidth(240)
         self.tree.currentItemChanged.connect(self._on_tree_select)
 
@@ -146,6 +174,7 @@ class MainWindow(QMainWindow):
         self.timeline = TimelinePage()
         self.custody = CustodyPage()
         self.artifacts = ArtifactsPage()
+        self.artifacts.open_usb.clicked.connect(self._open_usb_timeline)
         self.mitre = MitrePage()
         self.graph, self.branches, self.report = GraphPage(), BranchPage(), ReportPage()
         self.predictions = PredictionPage()
@@ -154,7 +183,10 @@ class MainWindow(QMainWindow):
         self.predictions.inspect.connect(self.inspect_artifact)
         self.graph.inspect.connect(self.inspect_artifact)
         self.branches.inspect.connect(self.inspect_artifact)
+        self.report.inspect.connect(self.inspect_artifact)
         self.pages = QStackedWidget()
+        self.memory = MemoryPage(self)
+        self.pages.addWidget(self.memory)
         self.pages.addWidget(self.snapshot_diff)
         for w in (self.info, self.listing, self.timeline, self.custody, self.artifacts, self.mitre, self.graph, self.predictions, self.branches, self.report):
             self.pages.addWidget(w)
@@ -221,7 +253,7 @@ class MainWindow(QMainWindow):
 
     def _set_case_ui(self, on: bool):
         for a in (self.a_close, self.a_add, self.a_analyze, self.a_timeline, self.a_custody, self.a_live, self.a_verify,
-                  self.a_note, self.a_graph, self.a_branches, self.a_report):
+                  self.a_note, self.a_memory, self.a_graph, self.a_branches, self.a_report):
             a.setEnabled(on)
 
     # ---- case lifecycle -------------------------------------------
@@ -273,6 +305,7 @@ class MainWindow(QMainWindow):
         self.case.close_connection()
         self.case = None
         self.result = None
+        self.memory.set_case(None)
         self.timeline.set_case(None)
         self.custody.set_case(None)
         self.tree.clear()
@@ -323,7 +356,10 @@ class MainWindow(QMainWindow):
         self._progress.setWindowModality(Qt.WindowModal)
         self._progress.setMinimumDuration(0)
         self._progress.setAutoClose(False)
-        self._worker.progress.connect(self._progress.setLabelText)
+        self._progress.setAutoReset(False)
+        self._progress.setMinimumWidth(520)
+        self._progress.findChild(QLabel).setTextFormat(Qt.PlainText)
+        self._worker.progress.connect(self._show_progress)
         self._progress.canceled.connect(self._worker.requestInterruption)
         self._worker.finished.connect(self._job_finished)
         self._set_case_ui(False)
@@ -331,6 +367,18 @@ class MainWindow(QMainWindow):
         self.a_open.setEnabled(False)
         self._progress.show()
         self._worker.start()
+
+    def _show_progress(self, update):
+        dialog = self._progress
+        if dialog is None or dialog.wasCanceled():
+            return
+        if isinstance(update, EventProgress):
+            dialog.setLabelText(update.text())
+            dialog.setRange(0, 100)
+            dialog.setValue(update.percent)
+        else:
+            dialog.setRange(0, 0)
+            dialog.setLabelText(update)
 
     def _job_finished(self):
         worker, dialog = self._worker, self._progress
@@ -348,23 +396,66 @@ class MainWindow(QMainWindow):
             self._callback(worker.result, worker.error)
 
     def acquire_live(self):
-        scope, ok = QInputDialog.getItem(self, "Acquire Windows evidence", "Copy into this case and record SHA-256 hashes for",
-                                         [*CAPABILITIES, "All snapshots and artifact sources", RAM_CAPTURE, RAM_IMPORT], 0, False)
-        if not ok:
+        dialog = AcquisitionDialog([*CAPABILITIES, "All snapshots and artifact sources", RAM_CAPTURE, RAM_IMPORT], self)
+        if not dialog.exec():
             return
+        self.acquire_selected(dialog.scope.currentText())
+
+    def acquire_selected(self, scope):
         selected = None
         if scope == RAM_CAPTURE:
+            if QMessageBox.question(self, "Capture physical RAM",
+                    "This runs the WinPmem Mini executable you select and may load a driver. "
+                    "The dump can contain private data and needs enough free disk space for physical RAM. "
+                    "Use a trusted collector on an authorized computer. Continue?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
             selected, _ = QFileDialog.getOpenFileName(self, "Select your WinPmem Mini executable to capture physical RAM",
                                                       "", "WinPmem Mini (winpmem_mini*.exe)")
         elif scope == RAM_IMPORT:
             selected, _ = QFileDialog.getOpenFileName(self, "Select a memory image to preserve", "",
-                                                      "Memory images (*.raw *.mem *.dmp);;All files (*)")
+                                                      "Memory images (*.raw *.mem *.dmp *.vmem);;All files (*)")
         if selected == "":
             return
         if scope == "All snapshots and artifact sources":
             scope = "All supported sources"
-        self._start_job("Acquiring Windows evidence", lambda p, c: acquire(self.case, scope, p, c, selected),
-                        self._ingest_finished)
+        def capture(progress, cancel):
+            sid = acquire(self.case, scope, progress, cancel, selected)
+            manifest = Path(self.case.get_source(sid)["path"]).parent / "manifest.json"
+            records = json.loads(manifest.read_text(encoding="utf-8"))
+            return sid, acquisition_issues(records), manifest
+
+        self._start_job("Acquiring Windows evidence", capture, self._acquisition_finished)
+
+    def _acquisition_finished(self, result, error):
+        if error == "cancelled":
+            self.statusBar().showMessage("Acquisition cancelled.", 6000)
+            return
+        if error:
+            box = QMessageBox(QMessageBox.Warning, "Windows acquisition", "", parent=self)
+            box.setTextFormat(Qt.PlainText)
+            box.setText(error)
+            if "Security:" in error:
+                box.setInformativeText("For existing case evidence, open Analysis → Login activity. "
+                                       "No new Security records were acquired.")
+            box.exec()
+            return
+        sid, issues, manifest = result
+        self._ingest_finished(sid, None)
+        is_memory = self.case.get_source(sid)["name"] in (f"Acquisition · {RAM_IMPORT}", f"Acquisition · {RAM_CAPTURE}")
+        if is_memory:
+            self.select_node("memory")
+            self.statusBar().showMessage("RAM dump saved and hashed. Choose a Volatility plugin.", 12000)
+        else:
+            self.statusBar().showMessage("Evidence indexed. Choose Run Analysis to extract events.", 12000)
+        if issues:
+            box = QMessageBox(QMessageBox.Warning, "Partial acquisition", "", parent=self)
+            box.setTextFormat(Qt.PlainText)
+            box.setText("RAM dump saved and hashed with warnings." if is_memory else
+                        "Available evidence was indexed. Run Analysis to extract events.")
+            box.setInformativeText("\n".join(issues[:4]))
+            box.setDetailedText("\n".join(issues) + f"\n\nManifest: {manifest}")
+            box.exec()
 
     def verify_hashes(self):
         def finished(summary, error):
@@ -397,8 +488,11 @@ class MainWindow(QMainWindow):
             return
         def analyze(progress, cancel):
             reader = EvidenceReader()
-            for sid in ids:
-                run_modules(self.case, reader, sid, progress, cancel)
+            for number, sid in enumerate(ids, 1):
+                run_modules(self.case, reader, sid, progress, cancel,
+                            source_label=f"Source {number}/{len(ids)} · ")
+            if cancel():
+                raise Cancelled()
             progress("Correlating events and ranking branches…")
             return analyze_case(self.case)
         self._start_job("Running analysis", analyze, self._analysis_finished)
@@ -435,6 +529,10 @@ class MainWindow(QMainWindow):
 
     def _on_artifact(self, row):
         self.detail.show_artifact(self.case.get_artifact(row["id"]) if row is not None else None)
+
+    def _open_usb_timeline(self):
+        self.timeline.reset_filters("USB Devices", refresh=False)
+        self.select_node("timeline")
 
     def _on_timeline_item(self, file_id, artifact_id):
         if self.case is None:
@@ -473,13 +571,15 @@ class MainWindow(QMainWindow):
 
         def mk(parent, text, data, icon=None, header=False, red=False):
             it = QTreeWidgetItem(parent if parent is not None else self.tree, [text])
+            it.setToolTip(0, tip(text))
             it.setData(0, Qt.UserRole, data)
             if icon:
                 it.setIcon(0, icon)
             if header:
                 it.setFont(0, bold)
             if red:
-                it.setForeground(0, QBrush(QColor("#b42318")))
+                it.setData(0, Qt.UserRole + 1, True)
+                it.setForeground(0, QBrush(QColor(color("#b42318"))))
             return it
 
         ds = mk(None, "Data Sources", {"kind": "section_ds"}, header=True)
@@ -503,7 +603,10 @@ class MainWindow(QMainWindow):
             n = case.scalar(f"SELECT COUNT(*) FROM files WHERE {cond}", params) or 0
             mk(fv, f"{label} ({n:,})", {"kind": "view", "view": key}, red=(key == "deleted" and n > 0))
         an = mk(None, "Analysis", {"kind": "section_an"}, header=True)
+        mk(an, "RAM dumps & Volatility", {"kind": "memory"})
         mk(an, "Timeline", {"kind": "timeline"})
+        mk(an, "Login activity", {"kind": "login_activity"})
+        mk(an, "Registry activity", {"kind": "registry_activity"})
         mk(an, "Compare live snapshots", {"kind": "snapshot_diff"})
         mk(an, "MITRE ATT&CK", {"kind": "mitre"})
         for key, label in (("graph", "Event graph"), ("predictions", "Activity predictions"), ("branches", "Predictive branches"), ("report", "Triage & reports")):
@@ -554,7 +657,7 @@ class MainWindow(QMainWindow):
             return
         d = cur.data(0, Qt.UserRole) or {}
         kind = d.get("kind")
-        self.detail.setVisible(kind in ("source", "dir", "view", "timeline", "artifacts"))
+        self.detail.setVisible(kind in ("source", "dir", "view", "timeline", "login_activity", "registry_activity", "artifacts"))
         if kind in ("dashboard", "section_case", "section_ds", "section_fv", "section_an", "section_art"):
             self._show_summary()
         elif kind in ("source", "dir"):
@@ -576,10 +679,13 @@ class MainWindow(QMainWindow):
             self.pages.setCurrentWidget(self.listing)
         elif kind == "artifacts":
             rows = self.case.rows(
-                "SELECT a.*, f.path AS path FROM artifacts a LEFT JOIN files f ON f.id=a.file_id WHERE a.category=? "
+                "SELECT a.*, f.path AS path, CASE WHEN a.module='USB install log' THEN a.details END AS local_details FROM artifacts a LEFT JOIN files f ON f.id=a.file_id WHERE a.category=? "
                 "ORDER BY a.ts DESC LIMIT ?", (d["category"], LIST_LIMIT))
             self.artifacts.set_rows(d["category"], rows)
             self.pages.setCurrentWidget(self.artifacts)
+        elif kind == "memory":
+            self.memory.set_case(self.case)
+            self.pages.setCurrentWidget(self.memory)
         elif kind == "snapshot_diff":
             self.snapshot_diff.set_case(self.case)
             self.pages.setCurrentWidget(self.snapshot_diff)
@@ -593,9 +699,16 @@ class MainWindow(QMainWindow):
         elif kind == "mitre":
             self.mitre.refresh_result(self.investigation())
             self.pages.setCurrentWidget(self.mitre)
-        elif kind == "timeline":
-            self.timeline.refresh()
+        elif kind in ("timeline", "login_activity", "registry_activity"):
             self.pages.setCurrentWidget(self.timeline)
+            if kind == "login_activity":
+                self.timeline.reset_filters("Login activity")
+            elif kind == "registry_activity":
+                self.timeline.reset_filters("Registry activity")
+            elif self.timeline.kind.currentText() in ("Login activity", "Registry activity"):
+                self.timeline.reset_filters()
+            else:
+                self.timeline.refresh()
         elif kind == "custody":
             self.custody.refresh()
             self.pages.setCurrentWidget(self.custody)
@@ -606,29 +719,48 @@ class MainWindow(QMainWindow):
         rows = "".join(
             f"<tr><td style='padding:2px 16px 2px 0'>{esc(s['name'])}</td><td style='padding-right:16px'>{esc(s['kind'])}</td>"
             f"<td style='padding-right:16px'>{fmt_size(s['size']) if s['size'] else ''}</td><td>{esc(s['status'])}</td></tr>"
-            for s in c.list_sources()) or "<tr><td colspan=4 style='color:#667085'>No data sources yet. Use <b>Add Data Source</b>.</td></tr>"
+            for s in c.list_sources()) or "<tr><td colspan=4>No data sources yet. Use <b>Add Data Source</b>.</td></tr>"
         files = c.scalar("SELECT COUNT(*) FROM files WHERE is_dir=0") or 0
         deleted = c.scalar("SELECT COUNT(*) FROM files WHERE deleted=1 AND is_dir=0") or 0
         result = self.investigation()
         risk = f"{result['risk']['score']} / 100 · {result['risk']['label']}" if result["event_count"] else "Awaiting parsed evidence"
+        coverage = result.get("coverage", {})
+        panel = ""
+        if coverage:
+            counts = "".join(
+                f"<tr><td>{esc(item['title'])}</td><td>{item['recorded']:,}</td>"
+                f"<td>{item['usable']:,}</td><td>{item['linked']:,}</td></tr>"
+                for item in coverage["actions"].values())
+            panel = (
+                "<h3>Evidence coverage · execution predictions</h3>"
+                f"<p>Sysmon events <b>{coverage['sysmon']:,}</b> · Process records <b>{coverage['starts']:,}</b> · "
+                f"With command lines <b>{coverage['commands']:,}</b> · Flagged <b>{coverage['flagged']:,}</b><br>"
+                f"With GUID <b>{coverage['guid']:,}</b> · With fallback fields only <b>{coverage['fallback']:,}</b></p>"
+                "<table cellpadding='4'><tr><th>Follow-up</th><th>Recorded</th><th>With identity fields</th>"
+                f"<th>Linked to flagged activity</th></tr>{counts}</table>"
+                "<p>Identity fields allow a check. Links also require the same host and a compatible process lifetime. "
+                "Counts include repeated observations. Missing logs can hide activity.</p>")
+            if not coverage["sysmon"]:
+                panel += ("<p>No Sysmon events found. Choose Acquire Windows evidence → Sysmon logs if Sysmon is configured "
+                          "or import an authorized Sysmon Operational EVTX and run analysis.</p>")
         metrics = [
             ("timeline", "Timeline", f"{result['dated_event_count']:,} dated artifacts · {result['undated_event_count']:,} with unknown time"),
             ("graph", "Event graph", f"{result['graph']['node_count']:,} nodes · {result['graph']['edge_count']:,} connections"),
             ("mitre", "ATT&CK findings", f"{len(result['findings']):,} indicators"),
             ("predictions", "Activity predictions", f"{len(result['predictions'])} scenarios"),
             ("branches", "Predictive branches", f"{len(result['next_steps'])} leads"),
-            ("report", "Risk triage", risk),
+            ("report", "Review priority", risk),
             ("custody", "Chain of custody", f"{c.scalar('SELECT COUNT(*) FROM custody'):,} entries"),
         ]
         stages = "".join(f"<tr><td style='padding:4px 24px 4px 0'><a href='{key}'>{esc(label)}</a></td>"
                          f"<td>{esc(value)}</td></tr>" for key, label, value in metrics)
         self.info.set_html(
             f"<h2 style='margin:0 0 4px 0'>{esc(c.name)}</h2>"
-            f"<p style='color:#667085;margin:0 0 14px 0'>Examiner: {esc(c.examiner)} &nbsp;|&nbsp; "
+            f"<p style='margin:0 0 14px 0'>Examiner: {esc(c.examiner)} &nbsp;|&nbsp; "
             f"Created: {fmt_time(int(c.get_meta('created_at', '0') or 0))} UTC &nbsp;|&nbsp; {esc(str(c.folder))}</p>"
-            f"<p><b>{files:,}</b> files indexed &nbsp;&nbsp; <b style='color:#b42318'>{deleted:,}</b> deleted files found "
+            f"<p><b>{files:,}</b> files indexed &nbsp;&nbsp; <b>{deleted:,}</b> deleted files found "
             f"&nbsp;&nbsp; <b>{(c.scalar('SELECT COUNT(*) FROM artifacts') or 0):,}</b> artifacts extracted</p>"
-            f"<h3>Investigation dashboard</h3><table>{stages}</table><h3>Data sources</h3><table>{rows}</table>"
+            f"<h3>Investigation dashboard</h3><table>{stages}</table>{panel}<h3>Data sources</h3><table>{rows}</table>"
             + (f"<h3>Notes</h3><p>{esc(c.get_meta('notes'))}</p>" if c.get_meta("notes") else ""))
         self.pages.setCurrentWidget(self.info)
 

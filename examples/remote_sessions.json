@@ -1,0 +1,227 @@
+[
+  {
+    "timestamp": "2026-01-17T01:00:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-1",
+    "source_ip": "192.0.2.7",
+    "type": "SSH login success"
+  },
+  {
+    "timestamp": "2026-01-17T01:01:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-1",
+    "source_ip": "192.0.2.7",
+    "type": "SSH command executed",
+    "detail": "Synthetic maintenance activity"
+  },
+  {
+    "timestamp": "2026-01-17T01:06:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-1",
+    "source_ip": "192.0.2.7",
+    "type": "SSH session closed"
+  },
+  {
+    "timestamp": "2026-01-17T02:00:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-2",
+    "source_ip": "192.0.2.7",
+    "type": "SSH login success"
+  },
+  {
+    "timestamp": "2026-01-17T02:01:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-2",
+    "source_ip": "192.0.2.7",
+    "type": "SSH command executed",
+    "detail": "Synthetic maintenance activity"
+  },
+  {
+    "timestamp": "2026-01-17T02:06:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-2",
+    "source_ip": "192.0.2.7",
+    "type": "SSH session closed"
+  },
+  {
+    "timestamp": "2026-01-17T03:00:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-3",
+    "source_ip": "192.0.2.7",
+    "type": "SSH login success"
+  },
+  {
+    "timestamp": "2026-01-17T03:01:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-3",
+    "source_ip": "192.0.2.7",
+    "type": "SSH command executed",
+    "detail": "Synthetic maintenance activity"
+  },
+  {
+    "timestamp": "2026-01-17T03:06:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-3",
+    "source_ip": "192.0.2.7",
+    "type": "SSH session closed"
+  },
+  {
+    "timestamp": "2026-01-17T04:00:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-4",
+    "source_ip": "192.0.2.7",
+    "type": "SSH login success"
+  },
+  {
+    "timestamp": "2026-01-17T04:01:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-4",
+    "source_ip": "192.0.2.7",
+    "type": "SSH file transfer",
+    "detail": "Synthetic maintenance activity"
+  },
+  {
+    "timestamp": "2026-01-17T04:06:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-4",
+    "source_ip": "192.0.2.7",
+    "type": "SSH session closed"
+  },
+  {
+    "timestamp": "2026-01-17T05:00:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-5",
+    "source_ip": "192.0.2.7",
+    "type": "SSH login success"
+  },
+  {
+    "timestamp": "2026-01-17T05:01:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-5",
+    "source_ip": "192.0.2.7",
+    "type": "SSH file transfer",
+    "detail": "Synthetic maintenance activity"
+  },
+  {
+    "timestamp": "2026-01-17T05:06:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-5",
+    "source_ip": "192.0.2.7",
+    "type": "SSH session closed"
+  },
+  {
+    "timestamp": "2026-01-17T06:55:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-6",
+    "source_ip": "192.0.2.7",
+    "type": "SSH login failed"
+  },
+  {
+    "timestamp": "2026-01-17T07:00:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-7",
+    "source_ip": "192.0.2.7",
+    "type": "SSH login success"
+  },
+  {
+    "timestamp": "2026-01-17T07:01:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-7",
+    "source_ip": "192.0.2.7",
+    "type": "SSH session opened"
+  },
+  {
+    "timestamp": "2026-01-17T07:02:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-7",
+    "source_ip": "192.0.2.7",
+    "type": "SSH command executed",
+    "detail": "Inventory report requested"
+  },
+  {
+    "timestamp": "2026-01-17T07:03:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-7",
+    "source_ip": "192.0.2.7",
+    "type": "SSH file transfer",
+    "detail": "SFTP upload of inventory.csv"
+  },
+  {
+    "timestamp": "2026-01-17T07:04:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-7",
+    "source_ip": "192.0.2.7",
+    "type": "SSH session closed"
+  },
+  {
+    "timestamp": "2026-01-17T07:05:00Z",
+    "host": "lab-ssh",
+    "user": "sam",
+    "session_id": "lab-7",
+    "source_ip": "192.0.2.7",
+    "type": "SSH privilege granted",
+    "detail": "Negative control after logout"
+  },
+  {
+    "timestamp": "2026-01-17T08:00:00Z",
+    "host": "lab-win",
+    "event_id": 4624,
+    "TargetLogonId": "0xABC",
+    "TargetUserName": "sam",
+    "TargetDomainName": "LAB",
+    "LogonType": 10
+  },
+  {
+    "timestamp": "2026-01-17T08:01:00Z",
+    "host": "lab-win",
+    "event_id": 4672,
+    "SubjectLogonId": "0xABC",
+    "SubjectUserName": "sam",
+    "SubjectDomainName": "LAB"
+  },
+  {
+    "timestamp": "2026-01-17T08:02:00Z",
+    "host": "lab-win",
+    "event_id": 4688,
+    "SubjectLogonId": "0xABC",
+    "SubjectUserName": "sam",
+    "SubjectDomainName": "LAB"
+  },
+  {
+    "timestamp": "2026-01-17T08:03:00Z",
+    "host": "lab-win",
+    "event_id": 4698,
+    "SubjectLogonId": "0xABC",
+    "SubjectUserName": "sam",
+    "SubjectDomainName": "LAB"
+  },
+  {
+    "timestamp": "2026-01-17T08:04:00Z",
+    "host": "lab-win",
+    "event_id": 4634,
+    "TargetLogonId": "0xABC",
+    "TargetUserName": "sam",
+    "TargetDomainName": "LAB"
+  }
+]

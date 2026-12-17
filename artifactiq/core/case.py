@@ -34,6 +34,13 @@ CREATE TABLE IF NOT EXISTS artifacts(
     tactic TEXT, confidence TEXT);
 CREATE INDEX IF NOT EXISTS ix_art_cat ON artifacts(category);
 CREATE INDEX IF NOT EXISTS ix_art_mitre ON artifacts(mitre_id);
+CREATE INDEX IF NOT EXISTS ix_art_source_file ON artifacts(source_id, file_id);
+CREATE TABLE IF NOT EXISTS parsed_files(
+    source_id INTEGER NOT NULL, file_id INTEGER NOT NULL, signature TEXT NOT NULL,
+    artifact_count INTEGER NOT NULL, PRIMARY KEY(source_id, file_id));
+CREATE TABLE IF NOT EXISTS memory_runs(
+    id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, image_sha256 TEXT NOT NULL,
+    plugin TEXT NOT NULL, created TEXT NOT NULL, result_sha256 TEXT NOT NULL, result_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS branch_reviews(
     technique TEXT PRIMARY KEY, status TEXT NOT NULL, notes TEXT NOT NULL, evidence_key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS custody(
@@ -203,17 +210,33 @@ class Case:
         c.execute("DELETE FROM artifacts WHERE source_id=?", (source_id,))
         c.commit()
 
-    def replace_artifacts(self, source_id, rows):
+    def cached_files(self, source_id):
+        return {r["file_id"]: (r["signature"], r["artifact_count"]) for r in self.rows(
+            """SELECT p.* FROM parsed_files p WHERE source_id=? AND artifact_count=(
+               SELECT COUNT(*) FROM artifacts a WHERE a.source_id=p.source_id AND a.file_id=p.file_id)""",
+            (source_id,))}
+
+    def replace_artifacts(self, source_id, rows, reused=None, parsed=None):
         """Preserve record references across reruns and retire IDs of removed records."""
         db = self.conn()
         columns = ",".join(self.ART_COLS)
         with db:
             db.execute("BEGIN IMMEDIATE")
+            # Stage verified hits first so their rows and IDs stay untouched.
+            def save(entries):
+                db.executemany("INSERT INTO parsed_files VALUES(?,?,?,?)",
+                               ((source_id, key, *value) for key, value in (entries or {}).items()))
+            db.execute("DELETE FROM parsed_files WHERE source_id=?", (source_id,))
+            save(reused)
+            changed = """source_id=? AND (file_id IS NULL OR file_id NOT IN
+                         (SELECT file_id FROM parsed_files WHERE source_id=?))"""
+            params = (source_id, source_id)
             previous = defaultdict(list)
-            for r in db.execute(f"SELECT id,{columns} FROM artifacts WHERE source_id=? ORDER BY id DESC", (source_id,)):
+            for r in db.execute(f"SELECT id,{columns} FROM artifacts WHERE {changed} ORDER BY id DESC", params):
                 previous[tuple(r)[1:]].append(r["id"])
             high = max(int(self.get_meta("artifact_high_water", "0")), self.scalar("SELECT MAX(id) FROM artifacts") or 0)
-            db.execute("DELETE FROM artifacts WHERE source_id=?", (source_id,))
+            db.execute(f"DELETE FROM artifacts WHERE {changed}", params)
+            save(parsed)
             def records():
                 nonlocal high
                 for row in rows:

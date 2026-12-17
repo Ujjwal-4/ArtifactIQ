@@ -1,6 +1,7 @@
 from collections import Counter
 from html import escape
 import json
+from .widgets import ScrollCombo, TableActions, tip
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QDialog, QVBoxLayout, QWidget)
@@ -19,12 +20,12 @@ class SnapshotPage(QWidget):
         title.setObjectName("h1")
         lay.addWidget(title)
         form = QFormLayout()
-        self.before, self.after = QComboBox(), QComboBox()
+        self.before, self.after = ScrollCombo(), ScrollCombo()
         form.addRow("Before (UTC)", self.before)
         form.addRow("After (UTC)", self.after)
         lay.addLayout(form)
         filters = QHBoxLayout()
-        self.filter = QComboBox()
+        self.filter = ScrollCombo()
         self.filter.addItems(["All observations", "Appeared", "Disappeared", "Changed", "Uncertain"])
         self.search = QLineEdit(placeholderText="Search by name, identity or details")
         self.search.setClearButtonEnabled(True)
@@ -35,6 +36,9 @@ class SnapshotPage(QWidget):
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
         self.table = QTableWidget(0, 3)
+        TableActions(self.table)
+        self.table.setColumnWidth(0, 124)
+        self.table.setColumnWidth(2, 420)
         self.table.setHorizontalHeaderLabels(["Observation", "Identity", "Details"])
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -100,8 +104,10 @@ class SnapshotPage(QWidget):
         self.table.setRowCount(len(self.rows))
         for n, row in enumerate(self.rows):
             for k, value in enumerate(row[:3]):
-                self.table.setItem(n, k, QTableWidgetItem(value))
-        self.table.resizeColumnToContents(1)
+                item = QTableWidgetItem(value)
+                item.setToolTip(tip(value))
+                self.table.setItem(n, k, item)
+        self.table.setColumnWidth(1, 300)
         counts = Counter(r[0] for r in self.results)
         summary = " · ".join(f"{counts[k]} {k.lower()}" for k in ("Appeared", "Disappeared", "Changed", "Uncertain"))
         self.status.setText(f"{summary} · Showing {len(self.rows)} rows" if self.after.currentData() is not None

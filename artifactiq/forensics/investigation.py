@@ -12,8 +12,9 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Any
 from .prediction import predict
+from .activity import assess, POINTS
 
-PHASE4_VERSION = "4.0.0"
+PHASE4_VERSION = "5.0.0"
 
 # Event IDs are contextual indicators, not proof by themselves.
 ATTACK_RULES = {
@@ -30,7 +31,6 @@ ATTACK_RULES = {
     4663: ("Collection", "T1005", "Data from Local System (object access; inspect object and access mask)", "low"),
 }
 
-SEVERITY_POINTS = {"critical": 25, "high": 15, "medium": 8, "low": 3, "info": 0}
 
 
 def _first(event: dict[str, Any], names: tuple[str, ...], default: Any = None) -> Any:
@@ -203,13 +203,14 @@ def _branches(events: list[dict[str, Any]], findings: list[dict[str, Any]]) -> l
         ("T1059.001", "Review PowerShell activity", "Inspect the recorded script and match its time and user to a process creation record.", ()),
     ]
     observed_ids = {e.get("event_id") for e in events}
+    levels = {e["phase4_id"]: e["activity_level"] for e in events}
     for tid, title, next_step, ids in branch_rules:
         hits = counts.get(tid, 0)
         if hits or (ids and ids[0] in observed_ids):
             # This is a deterministic triage priority, not a probability of future attacker behavior.
-            score = min(95, 30 + 15 * hits + (10 if ids and observed_ids.intersection(ids) else 0))
             refs = [e["phase4_id"] for e in events if e.get("event_id") in ids or any(
                 f["technique_id"] == tid for f in e["attack_findings"])]
+            score = POINTS[max(levels[ref] for ref in refs)]
             branches.append({"technique_id": tid, "title": title, "next_step": next_step, "event_refs": refs,
                              "priority_score": score, "confidence_label": "rule-supported lead",
                              "evidence_count": hits})
@@ -222,24 +223,14 @@ def analyze_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
     events.sort(key=lambda e: (e["timestamp_epoch"] is None,
                                e["timestamp_epoch"] if e["timestamp_epoch"] is not None else float("inf"),
                                e["phase4_id"]))
+    risk = assess(events)
     findings = []
     for event in events:
         for finding in event["attack_findings"]:
             findings.append({**finding, "event_ref": event["phase4_id"],
+                             "activity": event["activity"], "activity_reason": event["activity_reason"],
                              "timestamp_utc": event["timestamp_utc"], "source": event["source"],
                              "event_type": event["type"]})
-    # Aggregate by technique, not raw event count, so repetitive routine events do not
-    # dominate the score. Recurrence adds only a small capped triage weight.
-    technique_weights: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for finding in findings:
-        technique_weights[finding["technique_id"]].append(finding)
-    severity_points = 0
-    for technique_findings in technique_weights.values():
-        base = max(SEVERITY_POINTS.get(f["severity"], 0) for f in technique_findings)
-        recurrence_bonus = min(6, max(0, len(technique_findings) - 1) * 2) if base else 0
-        severity_points += base + recurrence_bonus
-    # Saturating score avoids unbounded scores; explicitly not a probability.
-    risk_score = min(100, int(round(100 * (1 - (0.985 ** severity_points))))) if severity_points else 0
     dated = [e for e in events if e["timestamp_utc"]]
     source_counts = Counter(e["source"] for e in events)
     return {
@@ -251,8 +242,7 @@ def analyze_events(raw_events: list[dict[str, Any]]) -> dict[str, Any]:
         "time_range": {"start": dated[0]["timestamp_utc"] if dated else None,
                        "end": dated[-1]["timestamp_utc"] if dated else None},
         "source_counts": dict(source_counts),
-        "risk": {"score": risk_score, "label": "Critical" if risk_score >= 80 else "High" if risk_score >= 60 else "Elevated" if risk_score >= 35 else "Guarded" if risk_score >= 15 else "Low",
-                 "method": "Transparent rule-weighted triage score; not a probability of compromise."},
+        "risk": risk,
         "timeline": events,
         "findings": findings,
         "attack_techniques": sorted({(f["technique_id"], f["technique"], f["tactic"]) for f in findings}),
@@ -296,5 +286,6 @@ def analyze_case(case):
                                             basis=row["type"] + " matched the desktop parser rule.")
         events.append(event)
     result = analyze_events(events)
-    result["predictions"] = predict(result["timeline"])
+    result["coverage"] = {}
+    result["predictions"] = predict(result["timeline"], result["coverage"])
     return result

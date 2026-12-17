@@ -13,6 +13,12 @@ htmlcov/
 # Generated installers and Python packages
 /build/
 /dist/
+/output/
+/tmp/
+*.exe
+*.msi
+*.pdf
+*.zip
 *.egg-info/
 
 # Local settings and credentials

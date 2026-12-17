@@ -11,9 +11,10 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QMessageB
 from PySide6.QtCore import Qt
 
 from ..forensics.fsimage import hexdump
+from ..forensics.authenticode import SUPPORTED, verify_signature
 from ..core.case import CaseError
 from ..core.reports import check_output
-from .widgets import fmt_size, fmt_time
+from .widgets import fmt_size, fmt_time, artifact_time, source_local_time
 
 VIEW_LIMIT = 128 * 1024
 HASH_LIMIT = 512 * 1024 * 1024
@@ -50,6 +51,10 @@ class DetailPanel(QTabWidget):
         self.btn_extract.clicked.connect(self.extract_file)
         bar.addWidget(self.btn_hash)
         bar.addWidget(self.btn_extract)
+        self.btn_signature = QPushButton("Verify signature…")
+        self.btn_signature.setToolTip("Check publisher and Windows trust on a temporary copy. Windows may consult certificate services.")
+        self.btn_signature.clicked.connect(self.check_signature)
+        bar.addWidget(self.btn_signature)
         bar.addStretch()
         self.meta_view = QTextBrowser()
         self.meta_view.setFrameShape(QTextBrowser.NoFrame)
@@ -75,6 +80,7 @@ class DetailPanel(QTabWidget):
     def show_file(self, f):
         self.current = f
         usable = f is not None and not f["is_dir"] and self.case is not None
+        self.btn_signature.setEnabled(usable and (f["ext"] or "").lower() in SUPPORTED)
         self.btn_hash.setEnabled(usable)
         self.btn_extract.setEnabled(usable)
         if f is None or self.case is None:
@@ -104,6 +110,7 @@ class DetailPanel(QTabWidget):
     def show_artifact(self, a):
         """Show a parsed artifact (event, download, USB record...) instead of a file."""
         self.current = None
+        self.btn_signature.setEnabled(False)
         self.btn_hash.setEnabled(False)
         self.btn_extract.setEnabled(False)
         if a is None:
@@ -112,11 +119,17 @@ class DetailPanel(QTabWidget):
         d = json.loads(a["details"] or "{}")
 
         def row(k, v):
-            return (f"<tr><td style='color:#667085;padding:2px 18px 2px 0'>{html.escape(str(k))}</td>"
+            return (f"<tr><td style='padding:2px 18px 2px 0'>{html.escape(str(k))}</td>"
                     f"<td>{html.escape(str(v)) if v not in (None, '') else '&ndash;'}</td></tr>")
 
-        rows = [("Type", a["type"]), ("Time (UTC)", fmt_time(a["ts"])), ("Summary", a["title"]),
+        local = source_local_time(a["details"]) if a["module"] == "USB install log" else ""
+        when = artifact_time(a)
+        if local and not a["ts"]:
+            when = local + " local (UTC offset unknown)"
+        rows = [("Type", a["type"]), ("Time", when), ("Summary", a["title"]),
                 ("Found by", a["module"]), ("Source file", a["file_path"])]
+        if a["category"] == "USB Devices":
+            rows.append(("Interpretation", "Device history alone cannot establish a file transfer."))
         if a["mitre_id"]:
             rows.append(("MITRE ATT&CK", f"{a['mitre_id']}  {a['mitre_name']}  ({a['tactic']}, {a['confidence']} confidence)"))
         rows += [(f"  {k}", v) for k, v in d.items()]
@@ -126,7 +139,7 @@ class DetailPanel(QTabWidget):
         self.setCurrentIndex(0)
 
     def _message(self, msg):
-        self.meta_view.setHtml(f"<p style='color:#667085;margin:12px'>{html.escape(msg)}</p>")
+        self.meta_view.setHtml(f"<p style='margin:12px'>{html.escape(msg)}</p>")
         self.hex_view.setPlainText("")
         self.text_view.setPlainText("")
 
@@ -134,7 +147,7 @@ class DetailPanel(QTabWidget):
         f, s = self.current, self.source
 
         def row(k, v):
-            return (f"<tr><td style='color:#667085;padding:2px 18px 2px 0'>{k}</td>"
+            return (f"<tr><td style='padding:2px 18px 2px 0'>{k}</td>"
                     f"<td>{html.escape(str(v)) if v not in (None, '') else '&ndash;'}</td></tr>")
 
         rows = [("Name", f["name"]), ("Path", f["path"]), ("Type", "Directory" if f["is_dir"] else (f["ext"] or "file")),
@@ -147,6 +160,27 @@ class DetailPanel(QTabWidget):
         self.meta_view.setHtml("<table>" + "".join(row(k, v) for k, v in rows) + "</table>")
 
     # ---- actions ---------------------------------------------------
+    def check_signature(self):
+        f, source, reader, case = self.current, self.source, self.reader, self.case
+        if not f:
+            return
+
+        def finish(result, error):
+            if error:
+                if error != "cancelled":
+                    QMessageBox.warning(self, "Verification unavailable", error)
+                return
+            case.log("Authenticode checked", f"File #{f['id']} " + json.dumps(result, ensure_ascii=False))
+            box = QMessageBox(self)
+            box.setWindowTitle("Windows signature verification")
+            box.setTextFormat(Qt.PlainText)
+            box.setText(f"{f['name']}\n\n" + "\n".join(f"{k} · {v or 'Unavailable'}" for k, v in result.items())
+                        + "\n\nWindows trust reflects this computer at verification time. A valid signature does not guarantee safety.")
+            box.exec()
+
+        self.window()._start_job("Verify signature", lambda progress, cancel:
+                                 verify_signature(reader, source, f, progress, cancel), finish)
+
     def compute_hashes(self):
         f = self.current
         if f is None or f["is_dir"]:

@@ -3,16 +3,19 @@ from __future__ import annotations
 import csv
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QSortFilterProxyModel, Qt, Signal
+from .widgets import ScrollCombo, TableActions, tip
+from PySide6.QtCore import QSignalBlocker, QSortFilterProxyModel, Qt, Signal
+from PySide6.QtWidgets import QSizePolicy
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QStyle, QTableView, QTextBrowser, QVBoxLayout, QWidget)
 
-from .widgets import Histogram, RowsModel, fmt_size, fmt_time
+from .widgets import Histogram, RowsModel, fmt_size, fmt_time, artifact_time, source_local_time
 from ..core.reports import check_output
 
 
 def _table(model, proxy=None):
     view = QTableView()
+    TableActions(view)
     if proxy is None:
         proxy = QSortFilterProxyModel(view)
         proxy.setSourceModel(model)
@@ -64,6 +67,10 @@ class ListingPage(QWidget):
         self.view, self.proxy = _table(self.model)
 
         self.title = QLabel("")
+        self.title.setTextFormat(Qt.PlainText)
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.title.setWordWrap(True)
+        self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.title.setObjectName("title")
         self.count = QLabel("")
         self.count.setObjectName("muted")
@@ -73,9 +80,8 @@ class ListingPage(QWidget):
         self.filter.textChanged.connect(self.proxy.setFilterFixedString)
 
         top = QHBoxLayout()
-        top.addWidget(self.title)
+        top.addWidget(self.title, 1)
         top.addWidget(self.count)
-        top.addStretch()
         top.addWidget(self.filter)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 4)
@@ -87,12 +93,13 @@ class ListingPage(QWidget):
 
     def set_rows(self, title, rows, show_path=False, note=""):
         self.title.setText(title)
+        self.title.setToolTip(tip(title))
         self.count.setText(f"{len(rows):,} items{note}")
         self.filter.clear()
         self.model.set_rows(rows)
         self.view.setColumnHidden(1, not show_path)
         self.view.sortByColumn(-1, Qt.AscendingOrder)
-        for i, w in enumerate((260, 280, 90, 90, 150, 150, 150, 150, 70)):
+        for i, w in enumerate((260, 440, 90, 90, 150, 150, 150, 150, 70)):
             self.view.setColumnWidth(i, w)
         self.fileSelected.emit(None)
 
@@ -110,12 +117,12 @@ class ListingPage(QWidget):
 
 class TimelinePage(QWidget):
     itemSelected = Signal(object, object)  # (file_id, artifact_id)
-    KINDS = ["All events", "Artifacts only", "Unknown time", "Modified", "Accessed", "Changed", "Created"]
+    KINDS = ["All events", "Artifacts only", "Unknown time", "Login activity", "Registry activity", "USB Devices", "Modified", "Accessed", "Changed", "Created"]
     E = " UNION ALL ".join(
-        f"SELECT id AS file_id, NULL AS artifact_id, {col} AS ts, '{kind}' AS kind, name, path, deleted, source_id "
+        f"SELECT id AS file_id, NULL AS artifact_id, {col} AS ts, '{kind}' AS kind, name, path, deleted, source_id, NULL AS category, NULL AS local_details "
         f"FROM files WHERE {col}>0" for col, kind in (("mtime","Modified"), ("atime","Accessed"), ("ctime","Changed"), ("crtime","Created"))
     ) + (" UNION ALL SELECT a.file_id, a.id, NULLIF(a.ts,0), a.type, COALESCE(a.title,''), COALESCE(f.path,''), "
-         "0, a.source_id FROM artifacts a LEFT JOIN files f ON f.id=a.file_id")
+         "0, a.source_id, a.category, CASE WHEN a.module='USB install log' THEN a.details END FROM artifacts a LEFT JOIN files f ON f.id=a.file_id")
     LIMIT = 1000
 
     def __init__(self, parent=None):
@@ -124,7 +131,7 @@ class TimelinePage(QWidget):
         self.month = None
         self.offset = 0
         cols = [
-            _col("Time (UTC)", lambda r: (fmt_time(r["ts"]) or "Unknown", r["ts"] or 0)),
+            _col("Time", lambda r: (artifact_time(r), r["ts"] or 0)),
             _col("Event", lambda r: (r["kind"], r["kind"])),
             _col("Name / summary", lambda r: (r["name"], r["name"].lower())),
             _col("Source path", lambda r: (r["path"], r["path"].lower())),
@@ -134,13 +141,13 @@ class TimelinePage(QWidget):
         self.model.alert_fn = lambda r: bool(r["deleted"])
         self.view, self.proxy = _table(self.model)
         self.hist = Histogram()
-        self.kind = QComboBox()
+        self.kind = ScrollCombo()
         self.kind.addItems(self.KINDS)
         self.count = QLabel("")
         self.count.setObjectName("muted")
         title = QLabel("Timeline")
         title.setObjectName("title")
-        hint = QLabel("Click a bar to filter by month.")
+        hint = self.hint = QLabel("Click a bar to filter by month.")
         hint.setObjectName("muted")
         top = QHBoxLayout()
         top.addWidget(title)
@@ -154,12 +161,15 @@ class TimelinePage(QWidget):
         filters = QHBoxLayout()
         self.search = QLineEdit(placeholderText="Search event, name or path · press Enter")
         self.search.setClearButtonEnabled(True)
-        self.source = QComboBox()
+        self.source = ScrollCombo()
         self.source.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.source.setMinimumContentsLength(14)
         self.source.addItem("All sources", None)
         filters.addWidget(self.search, 1)
         filters.addWidget(self.source)
+        reset = QPushButton("Reset filters")
+        reset.clicked.connect(lambda: self.reset_filters())
+        filters.addWidget(reset)
         self.export = QPushButton("Export CSV…")
         self.export.clicked.connect(self.export_csv)
         filters.addWidget(self.export)
@@ -187,9 +197,17 @@ class TimelinePage(QWidget):
         self.source.clear()
         self.source.addItem("All sources", None)
         for row in case.list_sources() if case else []:
-            self.source.addItem(row["name"], row["id"])
+            self.source.addItem(f"#{row['id']} · {row['name']}", row["id"])
         self.source.blockSignals(False)
         self.kind.setCurrentIndex(0)
+
+    def reset_filters(self, kind="All events", *, refresh=True):
+        with QSignalBlocker(self.source), QSignalBlocker(self.kind):
+            self.search.clear()
+            self.source.setCurrentIndex(0)
+            self.kind.setCurrentText(kind)
+        if refresh:
+            self.refresh()
 
     def _on_month(self, month):
         self.month = month
@@ -201,6 +219,15 @@ class TimelinePage(QWidget):
         clauses, params = [], []
         if k == "Artifacts only":
             clauses.append("artifact_id IS NOT NULL")
+        elif k == "Login activity":
+            clauses.append("""artifact_id IN (
+                SELECT id FROM artifacts WHERE module IN ('Event logs','Structured events')
+                AND CASE WHEN json_valid(details) THEN CAST(json_extract(details,'$.event_id') AS TEXT)
+                    END IN ('4624','4625','4634','4647','4648'))""")
+        elif k == "Registry activity":
+            clauses.append("artifact_id IN (SELECT id FROM artifacts WHERE module IN ('Registry','Registry export'))")
+        elif k == "USB Devices":
+            clauses.append("category='USB Devices'")
         elif k == "Unknown time":
             clauses.append("ts IS NULL")
         elif k != "All events":
@@ -223,7 +250,18 @@ class TimelinePage(QWidget):
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         data = self.case.rows(
             f"SELECT strftime('%Y-%m', ts, 'unixepoch') m, COUNT(*) c FROM ({self.E}) {where} GROUP BY m ORDER BY m", params)
-        self.hist.set_data([(r["m"], r["c"]) for r in data if r["m"]])
+        months = [(r["m"], r["c"]) for r in data if r["m"]]
+        self.hist.set_data(months)
+        self.hist.setVisible(bool(months))
+        self.hint.setText("Click a bar to filter by UTC month." if months else
+                          "UTC unavailable. Local times shown where recorded." if data else
+                          "No matching events. Check the filters.")
+        if self.kind.currentText() == "Login activity" and not data:
+            self.hint.setText("No matching logins. Check filters or analyze a Security log.")
+        if self.kind.currentText() == "Registry activity":
+            self.hint.setText("Key last write times where available." if data else
+                              "No matching entries. Check filters or analyze a registry snapshot.")
+        self.totals = {r["m"]: r["c"] for r in data}
         self._load_events()
 
     def query(self):
@@ -243,7 +281,7 @@ class TimelinePage(QWidget):
 
     def _load_events(self):
         query, params = self.query()
-        total = self.case.scalar(f"SELECT COUNT(*) {query}", params)
+        total = self.totals.get(self.month, 0) if self.month else sum(self.totals.values())
         rows = self.case.rows(f"SELECT * {query} ORDER BY ts DESC, source_id, file_id, artifact_id, kind LIMIT ? OFFSET ?",
                               [*params, self.LIMIT, self.offset])
         self.model.set_rows(rows)
@@ -252,7 +290,7 @@ class TimelinePage(QWidget):
         self.prev.setEnabled(self.offset > 0)
         self.next.setEnabled(self.offset + len(rows) < total)
         self.view.sortByColumn(0, Qt.DescendingOrder)
-        for i, w in enumerate((150, 170, 330, 330, 70)):
+        for i, w in enumerate((228, 170, 330, 440, 70)):
             self.view.setColumnWidth(i, w)
 
     def export_csv(self):
@@ -264,9 +302,9 @@ class TimelinePage(QWidget):
             check_output(self.case, path)
             with open(path, "w", newline="", encoding="utf-8-sig") as out:
                 writer = csv.writer(out)
-                writer.writerow(["UTC time", "Event", "Summary", "Path", "Source ID", "File ID", "Artifact ID"])
+                writer.writerow(["UTC time", "Event", "Summary", "Path", "Source ID", "File ID", "Artifact ID", "Source local time (offset unknown)"])
                 for r in self.case.conn().execute(f"SELECT * {query} ORDER BY ts DESC, source_id, file_id, artifact_id, kind", params):
-                    writer.writerow([fmt_time(r["ts"]), r["kind"], r["name"], r["path"], r["source_id"], r["file_id"], r["artifact_id"]])
+                    writer.writerow([fmt_time(r["ts"]), r["kind"], r["name"], r["path"], r["source_id"], r["file_id"], r["artifact_id"], source_local_time(r["local_details"])])
             self.case.log("Timeline exported", path)
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Timeline export", str(exc))
@@ -283,7 +321,7 @@ class ArtifactsPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         cols = [
-            _col("Time (UTC)", lambda r: (fmt_time(r["ts"]), r["ts"] or 0)),
+            _col("Time", lambda r: (artifact_time(r), r["ts"] or 0)),
             _col("Type", lambda r: (r["type"], r["type"])),
             _col("Summary", lambda r: (r["title"] or "", (r["title"] or "").lower())),
             _col("MITRE", lambda r: ((r["mitre_id"] or ""), (r["mitre_id"] or ""))),
@@ -304,6 +342,8 @@ class ArtifactsPage(QWidget):
         top.addWidget(self.title)
         top.addWidget(self.count)
         top.addStretch()
+        self.open_usb = QPushButton("View USB timeline")
+        top.addWidget(self.open_usb)
         top.addWidget(self.filter)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 4)
@@ -312,12 +352,13 @@ class ArtifactsPage(QWidget):
         self.view.selectionModel().currentRowChanged.connect(self._on_row)
 
     def set_rows(self, title, rows):
+        self.open_usb.setVisible(title == "USB Devices")
         self.title.setText(title)
         self.count.setText(f"{len(rows):,} items")
         self.filter.clear()
         self.model.set_rows(rows)
         self.view.sortByColumn(0, Qt.DescendingOrder)
-        for i, w in enumerate((150, 190, 380, 90, 90, 320)):
+        for i, w in enumerate((228, 190, 380, 90, 90, 440)):
             self.view.setColumnWidth(i, w)
         self.artifactSelected.emit(None)
 
@@ -390,7 +431,7 @@ class CustodyPage(QWidget):
             _col("Examiner", lambda r: (r["actor"], r["actor"])),
             _col("Action", lambda r: (r["action"], r["action"])),
             _col("Details", lambda r: (r["details"] or "", r["details"] or "")),
-            _col("Entry hash", lambda r: (r["entry_hash"][:16] + "...", r["entry_hash"])),
+            _col("Entry hash", lambda r: (r["entry_hash"], r["entry_hash"])),
         ]
         self.model = RowsModel(cols)
         self.view, self.proxy = _table(self.model)
@@ -429,9 +470,9 @@ class CustodyPage(QWidget):
     def verify(self):
         ok, bad, n = self.case.verify_custody()
         if ok:
-            self.status.setText(f"<span style='color:#067647'>Chain intact - {n} entries verified</span>")
+            self.status.setText(f"<b>Chain intact - {n} entries verified</b>")
         else:
-            self.status.setText(f"<span style='color:#b42318'>Chain BROKEN at entry #{bad}</span>")
+            self.status.setText(f"<b>Chain BROKEN at entry #{bad}</b>")
 
 
 class InfoPage(QTextBrowser):
