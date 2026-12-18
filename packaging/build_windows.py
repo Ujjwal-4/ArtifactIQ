@@ -1,5 +1,8 @@
 """Build the offline Windows installer with the project's 64-bit Python environment."""
+import argparse
 import os
+import re
+from importlib.metadata import distributions
 import struct
 import subprocess
 import sys
@@ -28,13 +31,56 @@ def bundle(z, src, dest):
             z.write(file, Path(dest) / file.relative_to(src) if src.is_dir() else dest)
 
 
+def check_reportlab(site):
+    versions = [d.version for d in distributions(path=[str(site)])
+                if d.metadata["Name"].lower() == "reportlab"]
+    if len(versions) != 1 or not re.fullmatch(r"4\.(?:[4-9]|[1-9]\d+)(?:\.\d+)?", versions[0]):
+        raise SystemExit(f"Expected one ReportLab >=4.4,<5 in {site}, found {versions}. "
+                         "Install requirements.txt in a fresh build environment.")
+    import reportlab
+    if (Path(reportlab.__file__).resolve().parent != (site / "reportlab").resolve()
+            or reportlab.Version != versions[0]):
+        raise SystemExit("ReportLab runtime and package metadata disagree.")
+    print(f"Bundling ReportLab {versions[0]}", flush=True)
+
+
+def sign(path, args):
+    if not args.certificate:
+        print(f"Unsigned development build of {path.name}", flush=True)
+        return
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    command = [str(powershell), "-NoProfile", "-NonInteractive", "-File",
+               str(ROOT / "packaging/sign_windows.ps1"), "-FilePath", str(path),
+               "-Thumbprint", args.certificate]
+    if args.test_certificate:
+        command.append("-TestCertificate")
+    import lief
+    subprocess.run(command, check=True)
+    binary = lief.PE.parse(str(path))
+    if binary is None or binary.verify_signature() != lief.PE.Signature.VERIFICATION_FLAGS.OK:
+        raise SystemExit(f"Authenticode signature verification failed for {path.name}")
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--certificate", help="Windows code-signing certificate thumbprint")
+    parser.add_argument("--test-certificate", action="store_true",
+                        help="Allow a self-signed development certificate only")
+    parser.add_argument("--output-dir", type=Path, default=DIST)
+    args = parser.parse_args()
+    if args.test_certificate and not args.certificate:
+        parser.error("--test-certificate requires --certificate")
+    if args.certificate and not re.fullmatch("[a-fA-F0-9]{40}", args.certificate):
+        parser.error("Invalid certificate thumbprint")
     if struct.calcsize("P") != 8 or not SITE.is_dir():
         raise SystemExit("Build with the project's 64-bit Windows virtual environment.")
-    DIST.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
+    check_reportlab(SITE)
+    output = args.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
         work = Path(tmp)
         compile_exe("Launcher.cs", work / "ArtifactIQ.exe")
+        sign(work / "ArtifactIQ.exe", args)
         archive = work / "app.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as z:
             for name in ("ArtifactIQ.exe",):
@@ -66,14 +112,18 @@ def main():
                 for pattern in patterns:
                     deps.extend(str(p.relative_to(SITE)) for p in libs.glob(pattern))
             for p in SITE.glob("*.dist-info"):
-                if not p.name.startswith("pip-"):
+                if not p.name.lower().startswith(("pip-", "lief-")):
                     deps.extend(str(f.relative_to(SITE)) for f in p.iterdir()
                                 if "licen" in f.name.lower() or f.name == "METADATA")
             for name in sorted(set(deps)):
                 bundle(z, SITE / name, Path("Lib/site-packages") / name)
-        compile_exe("Setup.cs", DIST / "ArtifactIQ-Setup.exe", "/r:Microsoft.CSharp.dll",
+        installer = work / "ArtifactIQ-Setup.exe"
+        compile_exe("Setup.cs", installer, "/r:Microsoft.CSharp.dll",
                     "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
                     "/resource:" + str(archive) + ",app.zip")
+        sign(installer, args)
+        installer.replace(output / installer.name)
+        print(output / installer.name)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,20 @@ py -3.13 -m venv .venv
 
 For later launches, run just the last command. Store cases, captures and reports outside the repository. Local evidence and installers are excluded from the public source tree.
 
+## Building the Windows installer
+
+Use the clean 64-bit virtual environment above. The builder checks that the ReportLab code and metadata agree and requires a stable version from 4.4 up to, but excluding, 5. The commands below require a Windows code-signing certificate with a private key already available to the build account.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install "lief>=0.16,<2"
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe packaging\build_windows.py --certificate YOUR_CERTIFICATE_THUMBPRINT
+~~~
+
+The builder signs the launcher before packaging, then signs the installer. It checks the selected signer and verifies both embedded signatures and file digests. The default destination is `dist/ArtifactIQ-Setup.exe`. Use `--output-dir` to keep builds separate. For public distribution use a publicly trusted code-signing certificate and verify on a clean Windows machine. This build path does not timestamp signatures.
+
+For local testing only, add `--test-certificate` to use a self-signed certificate. Windows may still show an unknown publisher warning. Leave the Windows trust stores unchanged. Omitting the certificate creates an unsigned development build.
+
 ## Appearance
 
 Toggle **View → Dark mode** at any time. ArtifactIQ remembers the choice for this Windows account. HTML and PDF exports retain their print colors.
