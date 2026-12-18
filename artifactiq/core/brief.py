@@ -55,7 +55,9 @@ def prepare(case, result):
     aggregate = dict(events=result["event_count"], undated=result["undated_event_count"],
                      triage_priority=risk["score"], activity=risk["counts"], rules=dict(rules),
                      technique_indicators=dict(techniques.most_common(12)),
-                     branch_reviews=[(b["technique_id"], b.get("status", "Open")) for b in result["next_steps"]],
+                     branch_reviews=[(b["technique_id"], b.get("status", "Open")) for b in result["next_steps"]
+                                     if re.fullmatch(r"T[0-9]{4}(?:\.[0-9]{3})?", str(b["technique_id"]))
+                                     and b.get("status", "Open") in ("Open", "Dismissed", "Inconclusive", "Confirmed")],
                      prediction_groups=len(result.get("predictions", [])),
                      memory_counts=[m.get("counts") for m in memory], custody_chain_valid=ok)
     return dict(name=case.name, examiner=case.examiner, analyzed=result["generated_at"],

@@ -69,6 +69,9 @@ class BriefTest(unittest.TestCase):
         self.assertEqual(brief.generate(payload, "fake-key"), draft)
         self.assertEqual(connect.call_args.args[0], "api.openai.com")
         self.assertEqual(connect.return_value.request.call_args.args[1], "/v1/responses")
+        body = json.loads(connect.return_value.request.call_args.args[2])
+        self.assertEqual(body["input"], payload["input"])
+        self.assertNotIn("private", json.dumps(body))
         response.read.return_value = b'{}'
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             brief.generate(payload, "fake-key")

@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QGraphicsScene,
                                QVBoxLayout, QWidget)
 
 from ..core.reports import esc, export_report, report_html, save_review
-from ..forensics.explanation import explain_case
+from ..forensics.explanation import explain_case, provider_url
 from ..forensics.branch_evidence import group_records, facts, guidance
 from ..forensics.activity import POINTS
 
@@ -677,7 +677,16 @@ class ReportPage(QWidget):
             bar.setValue(pos)
 
     def explain(self):
-        if QMessageBox.question(self, "Remote explanation", "Send the case name, derived findings and suggested checks to the configured AI provider?") != QMessageBox.Yes:
+        try:
+            destination = provider_url()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Remote explanation", str(exc))
+            return
+        prompt = (f"Send counts, the triage score and ATT&CK IDs to {destination}?\n\n"
+                  "Case names, evidence text, hosts, paths and notes stay local. "
+                  "Review the provider's retention policy before sending.")
+        if QMessageBox.question(self, "Remote explanation", prompt,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         def finished(answer, error):
             if error:

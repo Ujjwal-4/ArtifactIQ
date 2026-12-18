@@ -67,7 +67,7 @@ A checkpoint establishes a baseline only from the time you trust it. It cannot e
 
 **Export timing.** Reports and evidence manifests include the checkpoint at preparation. Findings CSV carries it per finding and custody JSON on the last row. Acquisition manifests include it per record before indexing. The companion file ending in `.custody.json` captures the ledger after the export entry or successful acquisition indexing. Use this small JSON for comparison, including for PDFs, large exports, empty findings and raw timeline or memory results. Automatic companions are unsigned. Copy them to independent storage promptly, or export a separate HMAC-protected checkpoint. A copy kept only inside the case provides no independent protection.
 
-The explanation works offline. The optional remote explanation button requires `ARTIFACTIQ_AI_BASE_URL`, `ARTIFACTIQ_AI_API_KEY`, and `ARTIFACTIQ_AI_MODEL`. Using it prompts before sending the case name, derived findings and suggested checks to the configured provider.
+The explanation works offline. The optional remote explanation button requires `ARTIFACTIQ_AI_BASE_URL`, `ARTIFACTIQ_AI_API_KEY`, and `ARTIFACTIQ_AI_MODEL`. Each request asks for approval and defaults to No. Only event, finding and prediction counts, the triage score and up to 12 ATT&CK IDs with counts are shared. Case names, notes, hostnames, paths and evidence text stay local. Configure an HTTPS endpoint. HTTP is supported only on loopback for local providers. Redirects are blocked.
 
 ### Professional assessment PDF
 
