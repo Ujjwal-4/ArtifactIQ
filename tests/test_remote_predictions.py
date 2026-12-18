@@ -62,7 +62,7 @@ class RemoteTests(unittest.TestCase):
             self.assertIsNone(predict([a, dict(b, **kw)])[0]["match_id"])
 
     def test_demo_import_and_ui(self):
-        app = QApplication.instance() or QApplication([])
+        self.app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
             case = Case.create(tmp, "Remote", "QA")
             try:

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QDialog, QTabWidget, QTextBrowser
+from PySide6.QtWidgets import QDialog, QTabWidget
 from artifactiq.core.case import Case
 from artifactiq.forensics.fsimage import EvidenceReader
 from artifactiq.forensics.ingest import ingest_source
@@ -49,7 +49,7 @@ class EvidenceTest(unittest.TestCase):
         _, matches = self.check()
         self.assertEqual([m[0] for m in matches], ["Corroborates","Corroborates","Excluded"])
         self.assertIn("PID reuse",matches[-1][-1])
-        app = QApplication.instance() or QApplication([])
+        self.app = QApplication.instance() or QApplication([])
         page = SnapshotPage()
         page.set_case(self.case)
         page.table.selectRow(0)

@@ -8,7 +8,7 @@ from PySide6.QtCore import QSignalBlocker, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtWidgets import QSizePolicy, QCheckBox, QInputDialog
 from pathlib import Path
 from ..core.custody import companion, compare, protect, read_checkpoint, snapshot, write_checkpoint
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QStyle, QTableView, QTextBrowser, QVBoxLayout, QWidget)
 
 from .widgets import Histogram, RowsModel, fmt_size, fmt_time, artifact_time, source_local_time

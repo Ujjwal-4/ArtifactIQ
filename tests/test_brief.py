@@ -1,7 +1,6 @@
 import json
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 from artifactiq.core import brief
 from artifactiq.core.brief_pdf import save_pdf

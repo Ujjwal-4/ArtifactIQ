@@ -3,7 +3,7 @@ from html import escape
 import json
 from .widgets import ScrollCombo, TableActions, tip
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import (QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+from PySide6.QtWidgets import (QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QDialog, QVBoxLayout, QWidget)
 
 from ..forensics.snapshot_diff import captures, compare
