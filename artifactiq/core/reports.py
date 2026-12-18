@@ -7,6 +7,7 @@ from pathlib import Path
 from collections import Counter
 
 from .custody import companion, snapshot
+from ..forensics.activity import priority_label
 from ..forensics.explanation import deterministic_explanation
 
 
@@ -60,9 +61,9 @@ def report_html(case, result, full=False, checkpoint=None):
     if not result["event_count"]:
         body.append("<p>Add a data source and run analysis to generate findings.</p>")
     else:
-        body.extend(["<h2>Investigation priority</h2>", f"<h1>{result['risk']['score']} / 100 · {esc(result['risk']['label'])}</h1>",
+        body.extend(["<h2>Investigation priority</h2>", f"<h1>{result['risk']['score']} / 100 · {esc(priority_label(result))}</h1>",
                      "<p>These rules prioritize review. They do not measure vulnerability or prove compromise. "
-                     "Normal means no elevated pattern matched. Missing logs can limit the assessment.</p>",
+                     "ATT&CK mappings and predictions are reviewed separately. Missing logs can limit the assessment.</p>",
                      f"<p>{esc(summary['executive_summary'])}</p>"])
         risk = result["risk"]
         body.append("<h2>Activity classification</h2>")

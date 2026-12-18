@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QHBoxLayout, 
                                QStyle, QToolBar, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ..core.case import Case, CaseError
+from ..forensics.activity import priority_label
 from ..forensics.fsimage import Cancelled, EvidenceReader
 from ..forensics.ingest import ingest_source
 from ..forensics.modules import EventProgress, run_modules
@@ -723,7 +724,7 @@ class MainWindow(QMainWindow):
         files = c.scalar("SELECT COUNT(*) FROM files WHERE is_dir=0") or 0
         deleted = c.scalar("SELECT COUNT(*) FROM files WHERE deleted=1 AND is_dir=0") or 0
         result = self.investigation()
-        risk = f"{result['risk']['score']} / 100 · {result['risk']['label']}" if result["event_count"] else "Awaiting parsed evidence"
+        risk = f"{result['risk']['score']} / 100 · {priority_label(result)}" if result["event_count"] else "Awaiting parsed evidence"
         coverage = result.get("coverage", {})
         panel = ""
         if coverage:

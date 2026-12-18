@@ -35,3 +35,16 @@ class ActivityTest(unittest.TestCase):
         for change in (dict(file_id=2), dict(Hashes=""), dict(provider="Other"), dict(host="other"),
                        dict(timestamp=None), dict(timestamp="2026-01-01T10:06:00Z")):
             self.assertEqual(analyze_events([alert, dict(execution, **change)])["risk"]["score"], 60)
+
+
+class PriorityDisplayTests(unittest.TestCase):
+    def test_zero_with_investigation_leads(self):
+        from artifactiq.forensics.activity import priority_label
+        result = dict(risk=dict(score=0, label="Normal activity"), event_count=2,
+                      findings=[{}] * 6, predictions=[{}])
+        label = priority_label(result)
+        self.assertIn("No elevated rules matched", label)
+        self.assertIn("6 ATT&CK findings", label)
+        self.assertIn("Activity predictions", label)
+        self.assertNotIn("Normal activity", label)
+        self.assertEqual(result["risk"]["score"], 0)

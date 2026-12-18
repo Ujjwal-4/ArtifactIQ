@@ -105,3 +105,18 @@ def assess(events):
     return dict(score=score, points=score, label=LEVELS[strongest] if events else "No events",
                 counts={level: counts[level] for level in LEVELS}, contributions=contributions,
                 method="Highest context tier plus five points for up to two additional distinct rules at that tier.")
+
+
+def priority_label(result):
+    """Keep the per-event classification separate from the case assessment."""
+    risk = result["risk"]
+    if risk["score"] or not result["event_count"]:
+        return risk["label"]
+    parts = ["No elevated rules matched."]
+    findings = len(result["findings"])
+    if findings:
+        noun = "finding" if findings == 1 else "findings"
+        parts.append(f"Review {findings:,} ATT&CK {noun}.")
+    if result.get("predictions"):
+        parts.append("Check Activity predictions for possible follow-up activity.")
+    return " ".join(parts)

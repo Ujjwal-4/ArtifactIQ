@@ -10,6 +10,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
+from ..forensics.activity import priority_label
 from ..forensics.memory import images
 from ..forensics.discrepancy import analyze_saved
 
@@ -61,7 +62,7 @@ def prepare(case, result):
                 created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 scope=result["time_range"], sources=[dict(s) for s in case.list_sources()],
                 examples=list(examples.values()), branches=result["next_steps"], memory=memory,
-                custody=(ok, bad, checked), label=risk["label"], aggregate=aggregate)
+                custody=(ok, bad, checked), label=priority_label(result), aggregate=aggregate)
 
 
 def local_sections(facts):

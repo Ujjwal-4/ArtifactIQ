@@ -77,7 +77,7 @@ def render(facts, sections, origin):
         story.append(para("CAUTION   /   Custody verification failed. Resolve before relying on this report.",10,"#A32F18",True))
     section(SECTIONS["summary"], sections["summary"])
     section(SECTIONS["impact"], sections["impact"])
-    section("Activity classification", f"{facts['label']}. The score prioritizes investigation. It cannot establish "
+    section("Activity classification", f"{facts['label'].rstrip('.')}. The score prioritizes investigation. It cannot establish "
             "vulnerability, compromise or intent. Unflagged events may still require review.")
     table(["Rule-based classification", "Records"], [(k, f"{v:,}") for k,v in a["activity"].items()], [.75,.25])
     story.append(para("Observed UTC range: " + " to ".join(str(facts["scope"][k] or "Unknown") for k in ("start","end")),9,muted))

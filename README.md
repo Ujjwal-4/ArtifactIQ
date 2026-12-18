@@ -51,7 +51,7 @@ Toggle **View → Dark mode** at any time. ArtifactIQ remembers the choice for t
 | Event graph | Find an entity or event and follow its relationships. Page through connections, double-click a neighbor to pivot, or inspect its source event. The selector shows up to 500 matches per search. |
 | Activity predictions | Search grouped hypotheses by category, outcome and subject. Inspect each trigger and candidate later record. |
 | Predictive branches | Filter by subject and host, compare dated observations, inspect the original records, save notes, and mark a lead open, confirmed, dismissed, or inconclusive. Changed supporting evidence reopens the lead for review. |
-| Triage & reports | Inspect the heuristic risk score and its calculation. Export HTML or PDF reports, full analysis JSON, findings CSV, a hash manifest, or the custody ledger. |
+| Triage & reports | A zero score means no elevated activity rule matched. Review ATT&CK findings and Activity predictions separately, including Office launches of PowerShell. Inspect the heuristic risk score and its calculation. Export HTML or PDF reports, full analysis JSON, findings CSV, a hash manifest, or the custody ledger. |
 
 **Data Source → Acquire Windows evidence** collects the selected category into a fresh folder under the open case. Available categories cover Windows event logs, Sysmon logs, login activity, selected registry keys, USB history, Chromium browser history, and file metadata. File metadata covers up to 5,000 files in Desktop, Documents, and Downloads. Each acquisition has a manifest recording copies, hashes and unavailable sources. Access depends on the account running the application.
 
