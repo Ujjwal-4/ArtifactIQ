@@ -153,9 +153,15 @@ class Case:
 
     def update_source(self, source_id: int, **fields):
         c = self.conn()
-        sets = ", ".join(f"{k}=?" for k in fields)
-        c.execute(f"UPDATE sources SET {sets} WHERE id=?", (*fields.values(), source_id))
-        c.commit()
+        statements = {
+            "status": "UPDATE sources SET status=? WHERE id=?",
+            "sha256": "UPDATE sources SET sha256=? WHERE id=?",
+        }
+        if not fields or fields.keys() - statements.keys():
+            raise ValueError("Only source status and sha256 can be updated.")
+        with c:
+            for column, value in fields.items():
+                c.execute(statements[column], (value, source_id))
 
     def get_source(self, source_id: int):
         return self.conn().execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()

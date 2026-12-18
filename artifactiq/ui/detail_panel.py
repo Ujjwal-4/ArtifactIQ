@@ -188,7 +188,7 @@ class DetailPanel(QTabWidget):
         if (f["size"] or 0) > HASH_LIMIT:
             QMessageBox.information(self, "File too large", "Hashing is limited to files up to 512 MB in this version.")
             return
-        md5, sha = hashlib.md5(), hashlib.sha256()
+        md5, sha = hashlib.md5(usedforsecurity=False), hashlib.sha256()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             for chunk in self.reader.iter_chunks(self.source, f):

@@ -12,7 +12,8 @@ import re
 import sqlite3
 import tempfile
 import time
-import xml.etree.ElementTree as ET
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -91,7 +92,7 @@ class Ctx:
 
     def extract(self, f, verify_only=False) -> Path:
         dest = self.workdir / f"{f['id']}_{re.sub(r'[^A-Za-z0-9._-]', '_', f['name'])}"
-        md5, sha = hashlib.md5(), hashlib.sha256()
+        md5, sha = hashlib.md5(usedforsecurity=False), hashlib.sha256()
         with (nullcontext() if verify_only else dest.open("wb")) as out:
             for chunk in self.reader.iter_chunks(self.source, f):
                 if self.cancel():
@@ -161,7 +162,9 @@ def _evtx_title(label, eid, d):
 
 def _evtx_record(xml: str):
     try:
-        root = ET.fromstring(xml)
+        root = ET.fromstring(xml, forbid_dtd=True)
+    except DefusedXmlException:
+        return None
     except ET.ParseError:
         # EvtRender can emit literal control bytes in event data. Show them
         # as escaped values rather than silently dropping the whole event.
@@ -169,8 +172,8 @@ def _evtx_record(xml: str):
         if escaped == xml:
             return None
         try:
-            root = ET.fromstring(escaped)
-        except ET.ParseError:
+            root = ET.fromstring(escaped, forbid_dtd=True)
+        except (ET.ParseError, DefusedXmlException):
             return None
     sysel = root.find("e:System", _NS)
     if sysel is None:

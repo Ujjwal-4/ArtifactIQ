@@ -52,7 +52,7 @@ def main():
             for path in (BASE / "DLLs").iterdir():
                 if path.suffix in {".pyd", ".dll"}:
                     bundle(z, path, "DLLs/" + path.name)
-            deps = ["Evtx", "Registry", "unicodecsv", "hexdump.py", "reportlab", "PIL", "charset_normalizer"]
+            deps = ["defusedxml", "Evtx", "Registry", "unicodecsv", "hexdump.py", "reportlab", "PIL", "charset_normalizer"]
             deps.extend(p.name for p in SITE.glob("pytsk3*.pyd"))
             for folder in ("PySide6", "shiboken6"):
                 libs = SITE / folder
