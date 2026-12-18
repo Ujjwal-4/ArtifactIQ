@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from ..core.custody import snapshot, companion
 from .event_reader import LOGIN_QUERY, export_events, native_events
 from .fsimage import Cancelled, EvidenceReader
 from .ingest import hash_file, ingest_source
@@ -172,8 +173,13 @@ def acquire(case, capability, progress, cancel, selected=None):
                 finally:
                     partial.unlink(missing_ok=True)
     finally:
-        (session / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        case.log("Acquisition session", f"{capability} / {session} / {sum(r.get('status')=='acquired' for r in manifest)} acquired")
+        try:
+            case.log("Acquisition session", f"{capability} / {session} / {sum(r.get('status')=='acquired' for r in manifest)} acquired")
+            cp = snapshot(case)
+            for record in manifest:
+                record["custody_checkpoint"] = cp
+        finally:
+            (session / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     if not any(r.get("status") == "acquired" for r in manifest):
         reasons = "\n".join(acquisition_issues(manifest)) or "No matching sources were found."
         raise OSError(f"{capability} could not be collected.\n\n{reasons}\n\nManifest: {session / 'manifest.json'}")
@@ -184,6 +190,7 @@ def acquire(case, capability, progress, cancel, selected=None):
             case.conn().execute("UPDATE files SET sha256=? WHERE source_id=? AND path=?",
                                 (record["sha256"], sid, "/" + record["path"]))
     case.conn().commit()
+    companion(case, session / "manifest.json")
     return sid
 
 

@@ -695,7 +695,7 @@ class ReportPage(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Export case report", f"{kind}.{ext}", f"{ext.upper()} (*.{ext})")
         if path:
             try:
-                export_report(self.case, self.result, path, kind)
-                self.window().statusBar().showMessage(f"Saved {path}", 6000)
+                checkpoint = export_report(self.case, self.result, path, kind)
+                self.window().statusBar().showMessage(f"Saved export and {checkpoint.name}. Keep the checkpoint separately.", 10000)
             except (ValueError, OSError) as exc:
                 QMessageBox.warning(self, "Export failed", str(exc))

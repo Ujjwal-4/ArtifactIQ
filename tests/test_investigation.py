@@ -141,7 +141,14 @@ class InvestigationTest(unittest.TestCase):
         self.win.a_report.trigger()
         for _, kind in self.win.report.FORMATS:
             output = self.root / ("report." + kind)
-            export_report(reopened, self.win.result, output, kind)
+            from artifactiq.core.custody import compare, read_checkpoint
+            side = export_report(reopened, self.win.result, output, kind)
+            self.assertEqual(compare(reopened, read_checkpoint(side)), 0)
+            if kind in ("json", "manifest", "custody"):
+                import json
+                obj = json.loads(output.read_text(encoding="utf-8"))
+                cp = (obj[-1] if kind == "custody" else obj)["custody_checkpoint"]
+                self.assertEqual(compare(reopened, cp), 1)
             self.assertGreater(output.stat().st_size, 20)
             if kind == "pdf":
                 self.assertTrue(output.read_bytes().startswith(b"%PDF"))

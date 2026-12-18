@@ -1,6 +1,6 @@
 # ArtifactIQ Desktop
 
-ArtifactIQ is a native PySide6 forensic workbench. Each case keeps its index, analyst decisions, and hash-linked custody ledger in a local SQLite database. Existing desktop case folders open directly.
+ArtifactIQ is a native PySide6 forensic workbench. Each case keeps its index, analyst decisions, and hash-linked custody ledger in a local SQLite database. The ledger alone checks internal consistency. Keep an independent checkpoint to detect rewritten or truncated history. Existing desktop case folders open directly.
 
 ## Install on Windows
 
@@ -55,7 +55,17 @@ Toggle **View → Dark mode** at any time. ArtifactIQ remembers the choice for t
 
 **Data Source → Acquire Windows evidence** collects the selected category into a fresh folder under the open case. Available categories cover Windows event logs, Sysmon logs, login activity, selected registry keys, USB history, Chromium browser history, and file metadata. File metadata covers up to 5,000 files in Desktop, Documents, and Downloads. Each acquisition has a manifest recording copies, hashes and unavailable sources. Access depends on the account running the application.
 
-**Data Source → Verify evidence hashes** rereads evidence with recorded baselines. **Record custody entry** adds an examiner note. **Chain of Custody → Verify chain** checks the linked ledger entries.
+**Data Source → Verify evidence hashes** rereads evidence with recorded baselines. **Record custody entry** adds an examiner note. **Chain of Custody → Check internal links** checks the current sequence and hashes. A database writer can recompute the chain or remove its last rows and still pass this check.
+
+### Protect and verify custody history
+
+1. After acquisition, review and each handoff, use **Chain of Custody → Export checkpoint**. Save a fresh file outside the case on independently controlled storage. Keep a dated, read-only history so you know which checkpoint is newest.
+2. For authentication, enable **Require HMAC passphrase** before exporting. Use a strong unique passphrase of at least 14 characters and store it separately. ArtifactIQ uses HMAC-SHA-256 with a random 16-byte salt and PBKDF2-HMAC-SHA-256 (600,000 iterations). The app does not save the passphrase. Anyone holding it can create checkpoints. This provides no public signature or trusted timestamp.
+3. Before relying on the case, choose **Compare checkpoint** and select the latest trusted JSON. Keep **Require HMAC passphrase** enabled for protected files so an unsigned replacement fails. ArtifactIQ checks internal links and compares the saved entry count, head hash and SHA-256 of the ordered, field-delimited ledger records at that position. A shorter or changed prefix fails. A match shows how many newer entries remain unprotected, including any case-open entry.
+
+A checkpoint establishes a baseline only from the time you trust it. It cannot expose earlier forgery, changes confined to newer entries, or rollback to an older valid checkpoint if you accept that older file. A writer who can replace both the database and an unsigned checkpoint can forge both. Verify evidence and report files separately.
+
+**Export timing.** Reports and evidence manifests include the checkpoint at preparation. Findings CSV carries it per finding and custody JSON on the last row. Acquisition manifests include it per record before indexing. The companion file ending in `.custody.json` captures the ledger after the export entry or successful acquisition indexing. Use this small JSON for comparison, including for PDFs, large exports, empty findings and raw timeline or memory results. Automatic companions are unsigned. Copy them to independent storage promptly, or export a separate HMAC-protected checkpoint. A copy kept only inside the case provides no independent protection.
 
 The explanation works offline. The optional remote explanation button requires `ARTIFACTIQ_AI_BASE_URL`, `ARTIFACTIQ_AI_API_KEY`, and `ARTIFACTIQ_AI_MODEL`. Using it prompts before sending the case name, derived findings and suggested checks to the configured provider.
 
@@ -275,4 +285,4 @@ If an individual plugin fails, open the error details and retry that plugin with
 
 The test clicked **Run all offline** in an offscreen ArtifactIQ window with a synchronous worker and an isolated in-memory SQLite case. A monotonic timer measured the click through completion, including the initial result display. Plugin times include CLI startup and JSON validation. Acquisition, symbol preparation and subsequent checks are excluded. This is one measurement. Storage, system load, symbol availability and dump contents can change timings.
 
-After timing, all five saved results reopened, passed their SHA-256 checks and displayed the expected number of rows. The test case's custody chain verified. All 351 PID and image-name pairs in the running process list also appeared in the tree and scan. A later comparison found exit timestamps and zero threads on both scan-only records, consistent with terminated processes. These checks establish workflow consistency and do not establish the completeness of the capture or the accuracy of every recovered record.
+After timing, all five saved results reopened, passed their SHA-256 checks and displayed the expected number of rows. The test case passed the internal custody link check. All 351 PID and image-name pairs in the running process list also appeared in the tree and scan. A later comparison found exit timestamps and zero threads on both scan-only records, consistent with terminated processes. These checks establish workflow consistency and do not establish the completeness of the capture or the accuracy of every recovered record.

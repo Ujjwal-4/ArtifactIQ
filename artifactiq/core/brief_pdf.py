@@ -8,6 +8,7 @@ from xml.sax.saxutils import escape
 
 from .brief import SECTIONS
 from .reports import check_output
+from .custody import companion, snapshot
 
 
 def render(facts, sections, origin):
@@ -117,9 +118,13 @@ def render(facts, sections, origin):
     story.append(PageBreak())
     heading("04    /    VERIFICATION", "Scope and evidence integrity")
     ok, bad, checked = facts["custody"]
-    section("Chain of custody", (f"Hash chain verified across {checked} entries." if ok else
+    section("Chain of custody", (f"Internal hash links checked across {checked} entries." if ok else
             f"Verification failed at entry {bad}.") + " This check covers the recorded chain at report preparation. "
             "Source bytes were not independently rehashed during export.")
+    if cp := facts.get("custody_checkpoint"):
+        section("Custody checkpoint before export", f"{cp['entry_count']} entries. Internal consistency only.")
+        section("Head SHA-256", cp["entry_hash"])
+        section("Ledger SHA-256", cp["ledger_sha256"])
     if facts["sources"]:
         table(["ID", "Evidence source", "Type", "Status"],
               [(s["id"], s["name"], s["kind"], s["status"]) for s in facts["sources"]], [.09,.51,.19,.21])
@@ -136,7 +141,8 @@ def render(facts, sections, origin):
 
 def save_pdf(case, facts, sections, origin, path):
     check_output(case, path)
-    data = render(facts, sections, origin)
+    cp = snapshot(case)
+    data = render(dict(facts, custody_checkpoint=cp, custody=(True, None, cp['entry_count'])), sections, origin)
     with tempfile.NamedTemporaryFile(dir=Path(path).parent, delete=False) as tmp:
         target = Path(tmp.name)
     try:
@@ -145,3 +151,4 @@ def save_pdf(case, facts, sections, origin, path):
     finally:
         target.unlink(missing_ok=True)
     case.log("Assessment PDF exported", f"{origin} / {path} / SHA-256 {hashlib.sha256(data).hexdigest()}")
+    return companion(case, path)

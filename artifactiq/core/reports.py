@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from collections import Counter
 
+from .custody import companion, snapshot
 from ..forensics.explanation import deterministic_explanation
 
 
@@ -48,10 +49,14 @@ def save_review(case, branch, status, notes):
     branch.update(status=status, notes=notes, needs_review=False)
 
 
-def report_html(case, result, full=False):
+def report_html(case, result, full=False, checkpoint=None):
     summary = deterministic_explanation(case.name, result)
     body = [f"<h1>{esc(case.name)}</h1><p>Examiner · {esc(case.examiner)} &nbsp; | &nbsp; "
             f"Generated · {esc(result['generated_at'])}</p>"]
+    if full:
+        cp = checkpoint or snapshot(case)
+        body.append(f"<h2>Custody checkpoint before export</h2><p>{cp['entry_count']} entries · Internal consistency only</p>"
+                    f"<p>Head SHA-256 · {cp['entry_hash']}</p><p>Ledger SHA-256 · {cp['ledger_sha256']}</p>")
     if not result["event_count"]:
         body.append("<p>Add a data source and run analysis to generate findings.</p>")
     else:
@@ -139,8 +144,10 @@ def check_output(case, path):
 def export_report(case, result, path, kind):
     from PySide6.QtGui import QTextDocument, QPdfWriter
     check_output(case, path)
+    rows = [dict(r) for r in case.rows("SELECT * FROM custody ORDER BY id")] if kind == "custody" else None
+    cp = snapshot(case, rows)
     if kind in ("html", "pdf"):
-        content = report_html(case, result, full=True)
+        content = report_html(case, result, full=True, checkpoint=cp)
         if kind == "html":
             Path(path).write_text(content, encoding="utf-8")
         else:
@@ -155,15 +162,22 @@ def export_report(case, result, path, kind):
     elif kind == "csv":
         with open(path, "w", encoding="utf-8-sig", newline="") as stream:
             cols = ["activity", "activity_reason", "severity", "technique_id", "technique", "basis", "event_ref", "timestamp_utc", "source"]
+            cols += ["custody_entry_count", "custody_entry_hash", "custody_ledger_sha256"]
             writer = csv.DictWriter(stream, fieldnames=cols, extrasaction="ignore")
             writer.writeheader()
-            writer.writerows(result["findings"])
+            for finding in result["findings"]:
+                writer.writerow(dict(finding, custody_entry_count=cp["entry_count"],
+                                     custody_entry_hash=cp["entry_hash"], custody_ledger_sha256=cp["ledger_sha256"]))
     else:
         obj = result
         if kind == "manifest":
             obj = {"sources": [dict(s) for s in case.list_sources()],
                    "hashed_files": [dict(f) for f in case.rows("SELECT source_id,path,size,sha256 FROM files WHERE sha256 IS NOT NULL")]}
         elif kind == "custody":
-            obj = [dict(r) for r in case.rows("SELECT * FROM custody ORDER BY id")]
+            obj = rows
+            obj[-1]["custody_checkpoint"] = cp
+        if kind != "custody":
+            obj = dict(obj, custody_checkpoint=cp)
         Path(path).write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
     case.log("Report exported", f"{kind} / {path}")
+    return companion(case, path)

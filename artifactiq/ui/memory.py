@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, Q
                                QPushButton, QTableView, QVBoxLayout, QWidget)
 
 from ..core.reports import check_output
+from ..core.custody import companion
 from ..forensics.discrepancy import LEVELS, analyze_saved
 from ..forensics.memory import PLUGINS, images, load_result, run_all_memory, run_memory
 from ..forensics.volatile import RAM_CAPTURE, RAM_IMPORT
@@ -464,12 +465,15 @@ class MemoryPage(QWidget):
         try:
             check_output(self.case, path)
             if self.comparison:
-                data = json.dumps(self.comparison, indent=2, ensure_ascii=False).encode()
+                from ..core.custody import snapshot
+                data = json.dumps(dict(self.comparison, custody_checkpoint=snapshot(self.case)), indent=2, ensure_ascii=False).encode()
                 Path(path).write_bytes(data)
                 self.case.log("Memory comparison exported", f"{path} / SHA-256 {hashlib.sha256(data).hexdigest()}")
+                companion(self.case, path)
                 return
             result = load_result(self.case, self.history.currentData())
             Path(path).write_bytes(result["result_json"].encode())
             self.case.log("Memory results exported", f"run-{result['id']} / {path} / SHA-256 {result['result_sha256']}")
+            companion(self.case, path)
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Memory export", str(exc))

@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 
 from .widgets import ScrollCombo, TableActions, tip
 from PySide6.QtCore import QSignalBlocker, QSortFilterProxyModel, Qt, Signal
-from PySide6.QtWidgets import QSizePolicy
+from PySide6.QtWidgets import QSizePolicy, QCheckBox, QInputDialog
+from pathlib import Path
+from ..core.custody import companion, compare, protect, read_checkpoint, snapshot, write_checkpoint
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
                                QPushButton, QStyle, QTableView, QTextBrowser, QVBoxLayout, QWidget)
 
@@ -306,6 +308,7 @@ class TimelinePage(QWidget):
                 for r in self.case.conn().execute(f"SELECT * {query} ORDER BY ts DESC, source_id, file_id, artifact_id, kind", params):
                     writer.writerow([fmt_time(r["ts"]), r["kind"], r["name"], r["path"], r["source_id"], r["file_id"], r["artifact_id"], source_local_time(r["local_details"])])
             self.case.log("Timeline exported", path)
+            companion(self.case, path)
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Timeline export", str(exc))
 
@@ -437,22 +440,33 @@ class CustodyPage(QWidget):
         self.view, self.proxy = _table(self.model)
         title = QLabel("Chain of custody")
         title.setObjectName("title")
-        hint = QLabel("Every action is logged; each entry is hash-linked to the previous one.")
+        hint = QLabel("Internal checks cannot detect a rewritten chain or a deleted tail. Compare with your latest independently stored checkpoint.")
         hint.setWordWrap(True)
         hint.setObjectName("muted")
-        self.btn = QPushButton("Verify chain")
-        self.btn.setObjectName("primary")
+        self.btn = QPushButton("Check internal links")
         self.btn.clicked.connect(self.verify)
+        self.keyed = QCheckBox("Require HMAC passphrase")
+        self.keyed.setToolTip("Use the same setting for export and comparison. Keep the passphrase outside the case.")
+        self.export_anchor = QPushButton("Export checkpoint…")
+        self.export_anchor.clicked.connect(self.export_checkpoint)
+        self.check_anchor = QPushButton("Compare checkpoint…")
+        self.check_anchor.setObjectName("primary")
+        self.check_anchor.clicked.connect(self.compare_checkpoint)
         self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
         top = QHBoxLayout()
-        top.addWidget(title)
-        top.addWidget(hint)
-        top.addStretch()
-        top.addWidget(self.status)
         top.addWidget(self.btn)
+        top.addWidget(self.keyed)
+        top.addStretch()
+        top.addWidget(self.export_anchor)
+        top.addWidget(self.check_anchor)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 4)
+        lay.addWidget(title)
+        lay.addWidget(hint)
         lay.addLayout(top)
+        lay.addWidget(self.status)
         lay.addWidget(self.view)
 
     def set_case(self, case):
@@ -470,9 +484,58 @@ class CustodyPage(QWidget):
     def verify(self):
         ok, bad, n = self.case.verify_custody()
         if ok:
-            self.status.setText(f"<b>Chain intact - {n} entries verified</b>")
+            self.status.setText(f"{n} entries internally consistent. No external checkpoint checked.")
         else:
-            self.status.setText(f"<b>Chain BROKEN at entry #{bad}</b>")
+            self.status.setText(f"Chain broken at entry #{bad}.")
+
+    def password(self, creating=False):
+        if not self.keyed.isChecked():
+            return None
+        secret, ok = QInputDialog.getText(self, "Examiner-held passphrase",
+            "Enter your checkpoint passphrase (at least 14 characters). It is never saved.", QLineEdit.Password)
+        if not ok:
+            raise ValueError("Cancelled.")
+        if creating:
+            confirmation, ok = QInputDialog.getText(self, "Confirm passphrase", "Repeat passphrase", QLineEdit.Password)
+            if not ok or confirmation != secret:
+                raise ValueError("Passphrases did not match. No checkpoint saved.")
+        return secret
+
+    def export_checkpoint(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save a new checkpoint outside the case",
+                                               "ledger.custody.json", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            check_output(self.case, path)
+            if self.case.folder.resolve() in Path(path).resolve().parents:
+                raise ValueError("Choose storage outside this case folder.")
+            password = self.password(creating=True)
+            cp = snapshot(self.case)
+            if password is not None:
+                cp = protect(cp, password)
+            write_checkpoint(path, cp)
+            mode = "HMAC-protected" if password is not None else "Unsigned"
+            self.status.setText(f"{mode} checkpoint saved for {cp['entry_count']} entries. Keep it independently protected.")
+        except FileExistsError:
+            self.status.setText("Choose a new filename. Previous checkpoints are preserved.")
+        except (ValueError, OSError) as exc:
+            self.status.setText(str(exc))
+
+    def compare_checkpoint(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select your latest independently stored checkpoint",
+                                               "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            cp = read_checkpoint(path)
+            password = self.password()
+            additional = compare(self.case, cp, password)
+            mode = "HMAC authenticated" if password is not None else "Unsigned checkpoint"
+            self.status.setText(f"{mode} · First {cp['entry_count']} entries match. "
+                                f"{additional} newer entries are outside this checkpoint.")
+        except (ValueError, OSError) as exc:
+            self.status.setText(f"Checkpoint comparison failed. {exc}")
 
 
 class InfoPage(QTextBrowser):

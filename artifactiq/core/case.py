@@ -139,16 +139,9 @@ class Case:
             c.commit()
 
     def verify_custody(self) -> tuple[bool, int | None, int]:
-        """Returns (ok, first_bad_entry_id, entries_checked)."""
-        prev = GENESIS
-        n = 0
-        for r in self.conn().execute("SELECT * FROM custody ORDER BY id"):
-            n += 1
-            expected = _entry_hash(prev, r["ts"], r["actor"], r["action"], r["details"] or "")
-            if r["prev_hash"] != prev or r["entry_hash"] != expected:
-                return False, r["id"], n
-            prev = r["entry_hash"]
-        return True, None, n
+        """Internal consistency only. Use custody.compare for independent verification."""
+        from .custody import scan
+        return scan(self.conn().execute("SELECT * FROM custody ORDER BY id"))[:3]
 
     # ---- sources / files ------------------------------------------
     def add_source(self, kind: str, name: str, path: str, size: int = 0) -> int:
