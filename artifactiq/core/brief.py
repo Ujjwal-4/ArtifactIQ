@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 from ..forensics.activity import priority_label
 from ..forensics.memory import images
+from ..forensics.rule_scan import load_scan
 from ..forensics.discrepancy import analyze_saved
 
 
@@ -60,7 +61,11 @@ def prepare(case, result):
                                      and b.get("status", "Open") in ("Open", "Dismissed", "Inconclusive", "Confirmed")],
                      prediction_groups=len(result.get("predictions", [])),
                      memory_counts=[m.get("counts") for m in memory], custody_chain_valid=ok)
-    return dict(name=case.name, examiner=case.examiner, analyzed=result["generated_at"],
+    scans = []
+    for row in case.rows("SELECT id FROM rule_runs ORDER BY id DESC LIMIT 10"):
+        saved = load_scan(case, row["id"])
+        scans.append({key: saved[key] for key in ("run", "engine", "source_id", "scanned", "skipped", "matches")})
+    return dict(scans=scans, name=case.name, examiner=case.examiner, analyzed=result["generated_at"],
                 created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 scope=result["time_range"], sources=[dict(s) for s in case.list_sources()],
                 examples=list(examples.values()), branches=result["next_steps"], memory=memory,

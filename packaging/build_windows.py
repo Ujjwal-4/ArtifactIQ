@@ -85,7 +85,7 @@ def main():
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=5) as z:
             for name in ("ArtifactIQ.exe",):
                 bundle(z, work / name, name)
-            for name in ("artifactiq", "main.py", "README.md", "examples/process_summary.py", "examples/remote_sessions.json", "examples/execution_checks.json"):
+            for name in ("artifactiq", "main.py", "README.md", "examples/process_summary.py", "examples/remote_sessions.json", "examples/execution_checks.json", "examples/rules", "examples/imports"):
                 bundle(z, ROOT / name, name)
             dll = f"python{sys.version_info.major}{sys.version_info.minor}"
             for name in ("pythonw.exe", "python.exe", dll + ".dll", "python3.dll", "vcruntime140.dll",
@@ -98,8 +98,13 @@ def main():
             for path in (BASE / "DLLs").iterdir():
                 if path.suffix in {".pyd", ".dll"}:
                     bundle(z, path, "DLLs/" + path.name)
-            deps = ["defusedxml", "Evtx", "Registry", "unicodecsv", "hexdump.py", "reportlab", "PIL", "charset_normalizer"]
+            deps = ["yaml", "defusedxml", "Evtx", "Registry", "unicodecsv", "hexdump.py", "reportlab", "PIL", "charset_normalizer"]
             deps.extend(p.name for p in SITE.glob("pytsk3*.pyd"))
+            yara_files = list(SITE.glob("yara*.pyd"))
+            if not yara_files or not (SITE / "yaml").is_dir():
+                raise SystemExit("Install PyYAML and yara-python before packaging.")
+            deps.extend(p.name for p in yara_files)
+            deps.extend(["volatility3", "pefile.py", "peutils.py", "ordlookup"])
             for folder in ("PySide6", "shiboken6"):
                 libs = SITE / folder
                 patterns = ["*.py", "msv*.dll", "vcruntime*.dll", "concrt*.dll"]

@@ -64,6 +64,8 @@ def _parse_time(value: Any) -> tuple[str | None, float | None]:
 
 
 def _event_id(event: dict[str, Any]) -> int | None:
+    if event.get("import_tool") == "Hayabusa":
+        return None
     value = _first(event, ("event_id", "EventID", "eventId"))
     if isinstance(value, int):
         return value
@@ -80,6 +82,8 @@ def _event_id(event: dict[str, Any]) -> int | None:
 
 def _classify(event: dict[str, Any]) -> list[dict[str, str]]:
     eid = _event_id(event)
+    if event.get("import_tool") == "Hayabusa":
+        return []
     findings: list[dict[str, str]] = []
     if eid in ATTACK_RULES:
         tactic, technique, name, severity = ATTACK_RULES[eid]
@@ -280,12 +284,19 @@ def analyze_case(case):
                      path=_first(details, ("saved_to", "ObjectName", "ImagePath", "path"), row["file_path"]))
         # Only trust technique mappings produced by desktop parsers.
         event.pop("desktop_finding", None)
+        if row["module"] in ("EvtxECmd", "Hayabusa", "Plaso"):
+            event["import_tool"] = row["module"]
+            event["timestamp"] = details.get("timestamp") or None
+        else:
+            event.pop("import_tool", None)
         if row["mitre_id"]:
             event["desktop_finding"] = dict(technique_id=row["mitre_id"], technique=row["mitre_name"],
                                             tactic=row["tactic"], severity=row["confidence"],
                                             basis=row["type"] + " matched the desktop parser rule.")
         events.append(event)
     result = analyze_events(events)
+    from .importers import correlations
+    result["external_links"] = correlations(result["timeline"])
     result["coverage"] = {}
     result["predictions"] = predict(result["timeline"], result["coverage"])
     return result

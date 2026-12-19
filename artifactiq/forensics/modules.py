@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .importers import adapt
 from .event_reader import readers
 from .fsimage import Cancelled
 from .investigation import _parse_time
@@ -57,6 +58,8 @@ PARSER_VERSION = 1
 
 def _signature(f, digest):
     version = [PARSER_VERSION, 2] if "sysmon" in f["name"].lower() else PARSER_VERSION
+    if f["ext"].lower() in ("csv", "json", "jsonl"):
+        version = [version, "external-1"]
     return json.dumps([version, f["path"], f["name"], f["ext"], digest])
 
 
@@ -395,19 +398,28 @@ def structured_events(ctx):
                     records = (json.loads(line) for line in stream if line.strip())
                 else:
                     records = json.load(stream)
+                imported = 0
                 registry = (f["name"] == "registry_snapshot.json" and isinstance(records, dict)
                             and records.get("format") == "ArtifactIQ.Registry.1")
                 if isinstance(records, dict):
                     records = records.get("events", [records])
-                for row in records or []:
+                for number, row in enumerate(records or [], 1):
                     if ctx.cancel():
                         raise Cancelled()
                     if not isinstance(row, dict):
                         continue
+                    if not registry:
+                        converted = adapt(row, number)
+                        external = converted is not row
+                        row = converted
+                    else:
+                        external = False
                     eid = str(row.get("event_id") or row.get("EventID") or row.get("EventId") or "")
                     if eid:
                         row["event_id"] = eid
                     slug, label = EVTX.get(eid, ("", eid))
+                    if external and "sysmon" in str(row.get("provider")).lower():
+                        slug = ""
                     kind = row.get("type") or row.get("event_type") or label
                     if not kind:
                         continue
@@ -416,8 +428,14 @@ def structured_events(ctx):
                     title = str(row.get("detail") or row.get("message") or row.get("description") or kind)
                     if registry:
                         slug = {"Run key entry": "run_key", "USB storage device": "usb_connected"}.get(kind, "")
-                    ctx.add(f, "Registry" if registry else "Structured events", str(row.get("category") or "Imported Events"),
+                    module = "Registry" if registry else "Structured events"
+                    if external:
+                        module = row["import_tool"]
+                        imported += 1
+                    ctx.add(f, module, str(row.get("category") or "Imported Events"),
                             str(kind), slug, epoch, title, row)
+                if imported:
+                    ctx.case.log("External export parsed", f"source #{ctx.source['id']} / {f['path']} / {imported} records / SHA-256 {ctx.digest}")
         except (ValueError, TypeError, UnicodeError, csv.Error) as exc:
             ctx.notes.append(f"{f['name']}: {exc}")
 

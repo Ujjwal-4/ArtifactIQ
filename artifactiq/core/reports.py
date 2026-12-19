@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from collections import Counter
 
+from ..forensics.rule_scan import load_scan
 from .custody import companion, snapshot
 from ..forensics.activity import priority_label
 from ..forensics.explanation import deterministic_explanation
@@ -81,6 +82,32 @@ def report_html(case, result, full=False, checkpoint=None):
                 refs = ", ".join([e["phase4_id"], *e["supporting_refs"]])
                 body.append(f"<p><b>{esc(e['activity'])} · {esc(e['activity_rule'])}</b><br>"
                             f"{esc(e['activity_reason'])} ({esc(refs)})</p>")
+    scans = case.rows("SELECT id FROM rule_runs ORDER BY id DESC")
+    if scans:
+        body.append("<h2>Local rule scans</h2><p>Historical matches require review. They do not change triage priority.</p>")
+        for item in scans if full else scans[:10]:
+            try:
+                r = load_scan(case, item["id"])
+            except ValueError as exc:
+                if full:
+                    raise
+                body.append(f"<p>Scan #{item['id']} omitted. {esc(exc)}</p>")
+                continue
+            body.append(f"<p><b>#{r['run']} {esc(r['engine'])} · {esc(r['rule_file'])}</b> · {esc(r['source'])} "
+                        f"· {esc(r['created'])}<br>{r['scanned']} scanned · {r['skipped']} skipped or out of scope "
+                        f"· {r['matches']} hits · {len(r['hits'])} saved<br>Rule SHA-256 · {esc(r['rule_sha256'])}</p>")
+            for h in r["hits"] if full else r["hits"][:5]:
+                ref = f"artifact-{h['artifact']}" if "artifact" in h else f"file-{h['file_id']}"
+                tags = ", ".join(h.get("techniques", h.get("tags", [])))
+                body.append(f"<p>{esc(h['rule'])} · {esc(tags)} · {esc(ref)} · {esc(h['path'])}</p>")
+    links = result.get("external_links", [])
+    if links:
+        body.append(f"<h2>Hayabusa alerts · {len(links):,}</h2>"
+                    "<p>Candidate links require the same host, channel, event ID and record ID within one second. "
+                    "These alerts may describe the same underlying record.</p>")
+        for link in links if full else links[:30]:
+            refs = ", ".join(link["candidates"]) or "No matching record"
+            body.append(f"<p>{esc(link['alert'])} · {esc(link['title'])} · {esc(link['status'])} · {esc(refs)}</p>")
     body.append("<h2>Sources</h2>")
     source_counts = Counter(e["source_id"] for e in result["timeline"])
     for s in case.list_sources():
@@ -171,6 +198,9 @@ def export_report(case, result, path, kind):
                                      custody_entry_hash=cp["entry_hash"], custody_ledger_sha256=cp["ledger_sha256"]))
     else:
         obj = result
+        if kind == "json":
+            obj = dict(result, rule_scans=[load_scan(case, row["id"]) for row in
+                                           case.rows("SELECT id FROM rule_runs ORDER BY id")])
         if kind == "manifest":
             obj = {"sources": [dict(s) for s in case.list_sources()],
                    "hashed_files": [dict(f) for f in case.rows("SELECT source_id,path,size,sha256 FROM files WHERE sha256 IS NOT NULL")]}

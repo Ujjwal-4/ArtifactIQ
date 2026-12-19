@@ -1,0 +1,18 @@
+title: Office launches PowerShell
+status: test
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  office:
+    ParentImage|endswith:
+      - winword.exe
+      - excel.exe
+  shell:
+    Image|endswith:
+      - powershell.exe
+      - pwsh.exe
+  condition: office and shell
+level: medium
+tags:
+  - attack.t1059.001

@@ -66,7 +66,7 @@ class AddSourceDialog(QDialog):
         self.setMinimumWidth(520)
         self.r_image = QRadioButton("Disk image  (.dd / .img / .raw)")
         self.r_folder = QRadioButton("Logical folder  (files from a folder on this computer)")
-        self.r_file = QRadioButton("Evidence file  (EVTX, browser history, registry hive, JSON or CSV)")
+        self.r_file = QRadioButton("Evidence file  (EVTX, browser history, registry hive, JSON, JSONL or CSV)")
         self.r_image.setChecked(True)
         self.path_edit = QLineEdit()
         PathField(self.path_edit)

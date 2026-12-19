@@ -21,6 +21,51 @@ Create a new case, choose **Add Data Source → Evidence file**, select a sample
 
 Open **Predictive branches** to compare observations and inspect original records. The **Investigation dashboard** shows which follow-up checks have supporting telemetry.
 
+## Validate a reference image
+
+Choose **Help → Validate reference image**. No open case is required. ArtifactIQ builds an 8 MiB FAT16 image in temporary storage from the two versioned JSON examples, runs normal indexing and analysis, and removes the temporary case. Use **Show Details** for the image digest, differences and individual checks. For a machine-readable result run `python -m artifactiq.validation` from the project directory. A failed check returns a nonzero exit code.
+
+The fixed examples contain **35 records** (8 execution and 27 remote-session records). Reference SHA-256 after normalizing the two input files to LF line endings is `c559a4c7e15f2e4b064016805ec7b873e7aa5352cb1e2d981db49679752cd03c` for the generated image. The check compares filename, UTC second, host, input type, event ID and session ID with multiplicity. It separately checks the image hash, internal custody links and selected execution, SSH and RDP follow-ups. This measures recovery of structured records from one synthetic image. It does not measure general detection accuracy, constitute NIST CFTT certification or establish court acceptance.
+
+## Import external timelines and alerts
+
+Use **Add Data Source → Evidence file** or **Logical folder**, then **Run Analysis**. Try the [three synthetic exports](examples/imports) together. The structured importer recognizes UTF-8 CSV, JSON arrays and JSONL up to 64 MiB per file. Original field values and a one-based export record number remain in artifact details. Case custody records the export digest. The raw evidence stays at its source.
+
+| Interchange format | Supported fields and limits |
+| --- | --- |
+| [Plaso psort](https://plaso.readthedocs.io/en/latest/sources/user/Using-psort.html) | Dynamic CSV with datetime, timestamp_desc, parser and message. JSON lines with timestamp in Unix microseconds, timestamp_desc and data_type. Use explicit timezone offsets in formatted times. Native .plaso storage is outside this importer. |
+| [Zimmerman EvtxECmd](https://github.com/EricZimmerman/evtx) | EventId, TimeCreated, Computer, Channel, Provider and EventRecordId or RecordNumber. Use UTC exports. Zone-less EvtxECmd times are assumed UTC. Payload columns are preserved as exported. Other Zimmerman formats require separate adapters. |
+| [Hayabusa](https://github.com/Yamato-Security/hayabusa/blob/main/website/docs/output/index.md) | Profiles with RuleTitle, Timestamp, Computer, EventID and Channel. Include RecordID and a UTC offset for correlation. Zone-less alert times stay unknown. |
+
+**Triage & reports** shows matches for Hayabusa alerts. Candidate records must agree on host, channel, event ID and record ID with less than a second between timestamps. Multiple candidates stay ambiguous. The alert is a secondary observation and cannot by itself count as a second Windows execution. Plaso entries share the timeline and graph when identifiers are available. The demo produces one linked alert. Supported schemas were tested with synthetic examples.
+
+## Local Sigma and YARA scans
+
+1. Add [execution_checks.json](examples/execution_checks.json) and run analysis. Open **Analysis → Sigma & YARA** and choose that source.
+2. Choose **Sigma** and load [office.yml](examples/rules/office.yml). Inspect the Office-to-PowerShell event and T1059.001 tag. The ordinary installer is a negative control.
+3. Choose **YARA files** and load [demo.yar](examples/rules/demo.yar). The rule deliberately finds a training marker in the JSON file. It provides no malware verdict.
+4. For **YARA memory**, import a local RAM image with its SHA-256 baseline and choose the image source. Only .raw, .mem, .vmem and .dmp files are eligible. Select a trusted YARA rule file. Select a hit to see the evidence and assessment.
+
+### Memory attribution and optional monitoring
+
+For a flat Windows x64 .raw or .mem capture, select the matching local symbol folder in **RAM dumps & Volatility**. Use **Run all offline** first to save process and network context. The mapping worker uses the Python Volatility 3 library offline independently of the external CLI. Existing scans need a rescan to populate attribution.
+
+ArtifactIQ retests the rule on 4 KiB pages containing matching string starts. A page match can differ from the original whole-file condition, especially for rules using offsets, file size or negative conditions. The mapper checks present lower-half process page tables and verifies virtual translations with Volatility. Shared pages, missing symbols, paged-out data, terminated processes and unsupported formats can limit attribution. Container dumps show file offsets only. The check samples up to 4,096 pages per image, 2,048 per rule and 120 seconds of page retesting. Details show up to 12 example locations and eight mappings each. Raw matched bytes are omitted.
+
+NetScan requires saved results for the same image, matching owner, PID and unambiguous lifetime. Endpoints are process context and do not prove the matched bytes made a connection. Signature verification needs a hashed indexed executable at the observed path. It describes that file only. Defender mappings can reflect inspected content or signatures. No mapping proves execution.
+
+**Watch new RAM dumps…** checks for newly indexed hashed RAM sources every one or two hours while this case is open. Choose a trusted rule file when starting the watch. Existing hashes are excluded. Each idle check handles the oldest pending source, scanning eligible files in that source. A changed rule file stops the next scan. Busy checks defer until the next interval. Closing the case stops the timer. This option does not acquire live RAM, monitor a filesystem folder or run as a background service.
+
+The [Sigma](https://sigmahq.io/docs/basics/modifiers.html) evaluator implements a subset of single-event Windows rules. Use one trusted YAML file with one or more documents. Services include security, system, application, sysmon and powershell. Categories include process_creation, process_termination, network_connection, dns_query, file_event, registry_set and ps_script. Named field maps support case-insensitive matching, * and ? wildcards, contains, startswith, endswith, all, boolean conditions, parentheses and 1/all of named groups. ATT&CK IDs come from rule tags. Unsupported conditions, regular expressions, YAML aliases and correlation rules are rejected. Coverage depends on parsed fields. Verify source field mappings before using community rules.
+
+[YARA](https://yara.readthedocs.io/en/stable/yarapython.html) runs locally with includes disabled. Only load reviewed rules. Scans use native code in the application process. Rule files are limited to 2 MiB. File mode scans indexed, non-deleted files up to 64 MiB, including files read from disk images, excluding RAM extensions. Timeouts are 15 seconds per file and one minute per GiB per dump, bounded to 3–30 minutes. Cancellation waits for an active match to return.
+
+Review scan coverage, skips and errors before interpreting zero hits. Historical scans save totals, the first 5,000 hits, and up to 20 error messages. Rules and results are hashed into custody. Keep your original rules and an independent custody checkpoint. HTML, full PDF and full analysis JSON include scan results. The assessment PDF summarizes the latest ten runs locally. Matches leave the triage score unchanged. No rules are automatically downloaded.
+
+### Collaboration roadmap
+
+Shared cases need individual examiner identities, authenticated handoffs, conflict handling and independently verifiable checkpoints. Until then use one writer per case and protect checkpoints separately.
+
 ## Run from source on Windows
 
 From the project folder in PowerShell, create the environment once and launch the app.
@@ -102,6 +147,43 @@ Review and edit the assessment, conditional impacts, validation steps, precautio
 Choose **Data Source → Acquire Windows evidence → Registry**, then **Run Analysis → Analysis → Registry activity**. The collector uses read-only Windows Registry queries under the current account. The JSON snapshot covers the machine Windows build, Run and RunOnce entries, registered uninstall entries in both software views, and USBSTOR history. It excludes per-user settings. The USB history option queries USBSTOR alongside SetupAPI. A combined capture reads USBSTOR once.
 
 Times represent key last writes. They cannot establish the installation time of a program or the last connection of a device. The manifest records collection times, missing keys and access errors. The SHA-256 digest covers the saved JSON. For complete offline SYSTEM or SOFTWARE hive analysis, import the hive file through **Add Data Source**.
+
+## Live event monitor and RAM recommendations
+
+Open a case and select **Analysis → Live event monitor** or **Data Source → Live event monitor**. Choose a preset, configure any optional rule files, then click **Start monitoring**. ArtifactIQ checks the computer running the app, even if the case contains evidence from another host. The first check covers one interval of recent events. Later checks read forward by record ID. **Check events now** polls immediately. Changing the event interval resets the wait. Monitoring starts only on request and stops when the case closes.
+
+| Event polling preset | Interval |
+|---|---:|
+| Project demonstration | 1 minute |
+| Regular monitoring (default) | 5 minutes |
+| Low-resource monitoring | 15 minutes |
+| Periodic investigation | 60 minutes |
+
+Presets change only built-in event polling. Each task supports 1–120 minutes. Stop monitoring before changing the other schedules. Intervals are remembered across sessions. Busy jobs can delay a check.
+
+| Task | Default | Operation |
+|---|---:|---|
+| Processes | 15 minutes | Takes a temporary baseline at start, then compares PID and creation time, name, handle count and working set. Missing start times remain uncertain. |
+| Sigma | 15 minutes | Select a trusted YAML file to enable. Checks relevant live channels with separate record positions. High and critical matches recommend RAM review. |
+| YARA files | 60 minutes | Select trusted YARA rules to enable. The first check occurs after one interval. Scans eligible files in sources newly indexed during monitoring. Existing sources and RAM images are excluded. |
+
+**Activity log…** displays the most recent 50 checks in the open case session, including process changes and up to 100 Sigma matches per check. Process snapshots are temporary. Use manual acquisition for preserved copies. Sigma match summaries are recorded in custody. YARA results are saved in **Sigma & YARA**. Recheck errors there and manually retry incomplete scans. The monitor does not watch arbitrary filesystem changes. Rule files are pinned by SHA-256 until reselected.
+
+**RAM scan settings…** opens the separate YARA memory watch. Enable it to scan newly indexed dumps on its own schedule. Attribution runs automatically on YARA memory hits. Stopping the live event monitor leaves that independent watch unchanged. Closing the case stops both.
+
+| Local channel | Events considered for a RAM recommendation |
+|---|---|
+| Security | Suspicious process creation (4688), audit log cleared (1102) |
+| System | Service installation referencing selected writable paths (7045) |
+| PowerShell Operational | Encoded commands or combined retrieval and evaluation indicators (4104) |
+| Sysmon Operational | Suspicious launches (1), remote threads into selected sensitive processes (8), process tampering (25) |
+| Windows Defender Operational | Detection recorded (1116), including potentially remediated threats |
+
+The monitor uses built-in checks. It reports channel access errors separately, processes batches of up to 2,000 relevant records per channel and retries when the case is busy. Missing Sysmon, restricted Security access, disabled auditing, missing command lines, cleared logs or rollover can limit coverage. Polling can miss short-lived activity.
+
+Click **Test alert → Simulate RAM capture** to preview a synthetic Sysmon event 25 without changing evidence, writing a custody entry, or starting WinPmem. The preview works without Sysmon and does not test live channel access.
+
+New recommendations open a popup with **Acquire RAM…**, **Review events** and **Later**. The status button opens the latest 500 recommendations with the host, UTC time, event and record IDs, reason and subject. The custody ledger saves a summary with the rendered XML SHA-256. Acquire the original event logs separately to preserve the records. **Acquire RAM…** is also available manually with an empty list. It opens the confirmation and WinPmem selection flow. The monitor itself never starts physical memory acquisition. A recommendation is an investigative lead and may reflect legitimate activity.
 
 ## Windows event logs, Sysmon and login activity
 

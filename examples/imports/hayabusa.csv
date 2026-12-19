@@ -1,0 +1,2 @@
+Timestamp,Computer,Channel,EventID,RecordID,Level,RuleTitle,Details
+2026-01-17 09:00:02.100 +00:00,LAB-01,Sec,4688,123,med,PowerShell launch,Review this demo event

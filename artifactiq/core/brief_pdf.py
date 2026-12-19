@@ -101,6 +101,12 @@ def render(facts, sections, origin):
     if a["technique_indicators"]:
         story.append(para("Most frequent mappings (up to 12): " + "   /   ".join(
             f"{k} ({v})" for k,v in a["technique_indicators"].items()), 9, muted))
+    if facts.get("scans"):
+        section("Local rule scans", "Latest ten runs at most. Review matches against the source. "
+                "Skipped items include records outside the rule scope.")
+        table(["Run / source", "Engine", "Scanned", "Skipped", "Matches"],
+              [(f"#{s['run']} / #{s['source_id']}", s["engine"], s["scanned"], s["skipped"], s["matches"])
+               for s in facts["scans"]], [.23, .27, .17, .16, .17])
     section("Memory evidence", "Saved Volatility results were compared by image digest where available. "
             "No new memory scan was performed." if facts["memory"] else "No hashed RAM image was available.")
     for mem in facts["memory"]:

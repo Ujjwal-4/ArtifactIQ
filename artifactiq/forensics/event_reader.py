@@ -1,4 +1,4 @@
-"""Read offline EVTX files without opening a live Windows channel."""
+"""Read offline EVTX files or explicitly selected live Windows channels."""
 import ctypes as ct
 import os
 from contextlib import contextmanager
@@ -22,7 +22,7 @@ def export_events(channel, destination, query="*", *, offline=False):
 
 
 @contextmanager
-def native_events(path, cancel):
+def native_events(path, cancel, *, live=False, xpath="*", reverse=False):
     """Count via log metadata and render batches using Windows Event Log."""
     api = ct.WinDLL("wevtapi", use_last_error=True)
     handle, dword = wt.HANDLE, wt.DWORD
@@ -38,7 +38,7 @@ def native_events(path, cancel):
     advance = bind("EvtNext", wt.BOOL, handle, dword, ct.POINTER(handle), dword, dword, ct.POINTER(dword))
     render = bind("EvtRender", wt.BOOL, handle, handle, dword, dword, ct.c_void_p,
                   ct.POINTER(dword), ct.POINTER(dword))
-    log = open_log(None, str(path), 2)  # EvtOpenFilePath
+    log = open_log(None, str(path), 1 if live else 2)
     if not log:
         raise ct.WinError(ct.get_last_error())
     try:
@@ -74,7 +74,8 @@ def native_events(path, cancel):
                 for i in range(returned.value):
                     close(batch[i])
 
-    result = query(None, str(path), "*", 0x102)  # file path, forward order
+    flags = (1 if live else 2) | (0x200 if reverse else 0x100)
+    result = query(None, str(path), xpath, flags)
     if not result:
         raise ct.WinError(ct.get_last_error())
     stream = records()

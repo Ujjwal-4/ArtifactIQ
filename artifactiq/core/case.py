@@ -38,6 +38,9 @@ CREATE INDEX IF NOT EXISTS ix_art_source_file ON artifacts(source_id, file_id);
 CREATE TABLE IF NOT EXISTS parsed_files(
     source_id INTEGER NOT NULL, file_id INTEGER NOT NULL, signature TEXT NOT NULL,
     artifact_count INTEGER NOT NULL, PRIMARY KEY(source_id, file_id));
+CREATE TABLE IF NOT EXISTS rule_runs(
+    id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL, engine TEXT NOT NULL, created TEXT NOT NULL,
+    report TEXT NOT NULL, digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS memory_runs(
     id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, image_sha256 TEXT NOT NULL,
     plugin TEXT NOT NULL, created TEXT NOT NULL, result_sha256 TEXT NOT NULL, result_json TEXT NOT NULL);

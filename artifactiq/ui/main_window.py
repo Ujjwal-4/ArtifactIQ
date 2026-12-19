@@ -21,6 +21,8 @@ from ..core.reports import reviewed_branches
 from ..forensics.acquisition import CAPABILITIES, acquire, acquisition_issues, verify_evidence
 from ..forensics.volatile import RAM_CAPTURE, RAM_IMPORT
 from ..forensics.investigation import analyze_case
+from .rules import RulePage
+from .monitor import MonitorPage
 from .investigation import BranchPage, GraphPage, PredictionPage, ReportPage
 from .snapshot_diff import SnapshotPage
 from .detail_panel import DetailPanel
@@ -58,7 +60,8 @@ class CaseWorker(QThread):
         except Exception as exc:
             self.error = str(exc)
         finally:
-            self.case.close_connection()
+            if self.case is not None:
+                self.case.close_connection()
 
 
 class MainWindow(QMainWindow):
@@ -81,6 +84,7 @@ class MainWindow(QMainWindow):
         self._build_central()
         self.status_label = QLabel("No case open")
         self.statusBar().addWidget(self.status_label)
+        self.statusBar().addPermanentWidget(self.monitor.badge)
         self._set_case_ui(False)
 
     # ---- construction ---------------------------------------------
@@ -109,12 +113,14 @@ class MainWindow(QMainWindow):
         self.a_timeline = act("Timeline", "SP_FileDialogDetailedView", lambda: self.select_node("timeline"))
         self.a_custody = act("Chain of Custody", "SP_FileDialogInfoView", lambda: self.select_node("custody"))
         self.a_live = act("Acquire Windows evidence…", "SP_ComputerIcon", self.acquire_live)
+        self.a_monitor = act("Live event monitor…", "SP_ComputerIcon", lambda: self.select_node("monitor"))
         self.a_verify = act("Verify evidence hashes", "SP_DialogApplyButton", self.verify_hashes)
         self.a_note = act("Record custody entry…", "SP_FileDialogNewFolder", self.custody_note)
         self.a_memory = act("RAM dumps && Volatility", "SP_ComputerIcon", lambda: self.select_node("memory"))
         self.a_graph = act("Event graph", "SP_FileDialogListView", lambda: self.select_node("graph"))
         self.a_branches = act("Predictive branches", "SP_ArrowRight", lambda: self.select_node("branches"))
         self.a_report = act("Triage & reports", "SP_FileIcon", lambda: self.select_node("report"))
+        self.a_validate = act("Validate reference image…", "SP_DialogApplyButton", self.validate_reference)
         self.a_about = act("About ArtifactIQ", "SP_MessageBoxInformation", self.about)
 
     def _build_menus(self):
@@ -124,7 +130,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self.a_exit)
         m = mb.addMenu("&Data Source")
-        m.addActions([self.a_add, self.a_live, self.a_memory, self.a_analyze, self.a_verify, self.a_note])
+        m.addActions([self.a_add, self.a_live, self.a_monitor, self.a_memory, self.a_analyze, self.a_verify, self.a_note])
         m = mb.addMenu("&View")
         m.addActions([self.a_timeline, self.a_graph, self.a_branches, self.a_report, self.a_custody])
         m.addSeparator()
@@ -133,6 +139,7 @@ class MainWindow(QMainWindow):
         self.a_dark.setChecked(bool(QApplication.instance().property("darkMode")))
         self.a_dark.toggled.connect(self.toggle_theme)
         m = mb.addMenu("&Help")
+        m.addAction(self.a_validate)
         m.addAction(self.a_about)
 
     def toggle_theme(self, dark):
@@ -187,6 +194,10 @@ class MainWindow(QMainWindow):
         self.report.inspect.connect(self.inspect_artifact)
         self.pages = QStackedWidget()
         self.memory = MemoryPage(self)
+        self.rules = RulePage(self)
+        self.monitor = MonitorPage(self)
+        self.pages.addWidget(self.monitor)
+        self.pages.addWidget(self.rules)
         self.pages.addWidget(self.memory)
         self.pages.addWidget(self.snapshot_diff)
         for w in (self.info, self.listing, self.timeline, self.custody, self.artifacts, self.mitre, self.graph, self.predictions, self.branches, self.report):
@@ -254,7 +265,7 @@ class MainWindow(QMainWindow):
 
     def _set_case_ui(self, on: bool):
         for a in (self.a_close, self.a_add, self.a_analyze, self.a_timeline, self.a_custody, self.a_live, self.a_verify,
-                  self.a_note, self.a_memory, self.a_graph, self.a_branches, self.a_report):
+                  self.a_note, self.a_memory, self.a_graph, self.a_branches, self.a_report, self.a_monitor):
             a.setEnabled(on)
 
     # ---- case lifecycle -------------------------------------------
@@ -288,6 +299,7 @@ class MainWindow(QMainWindow):
         self.case = case
         self.reader = EvidenceReader()
         self.timeline.set_case(case)
+        self.monitor.set_case(case)
         self.custody.set_case(case)
         self.detail.set_context(case, self.reader)
         recents = [p for p in (self.settings.value("recent", []) or []) if p != str(case.folder)]
@@ -302,6 +314,8 @@ class MainWindow(QMainWindow):
     def close_case(self, silent=False):
         if self.case is None:
             return
+        self.rules.stop_watch()
+        self.monitor.set_case(None)
         self.case.log("Case closed", "")
         self.case.close_connection()
         self.case = None
@@ -387,7 +401,7 @@ class MainWindow(QMainWindow):
         dialog.close()
         dialog.deleteLater()
         worker.deleteLater()
-        self._set_case_ui(True)
+        self._set_case_ui(self.case is not None)
         self.a_new.setEnabled(True)
         self.a_open.setEnabled(True)
         self.result = None
@@ -605,10 +619,12 @@ class MainWindow(QMainWindow):
             mk(fv, f"{label} ({n:,})", {"kind": "view", "view": key}, red=(key == "deleted" and n > 0))
         an = mk(None, "Analysis", {"kind": "section_an"}, header=True)
         mk(an, "RAM dumps & Volatility", {"kind": "memory"})
+        mk(an, "Live event monitor", {"kind": "monitor"})
         mk(an, "Timeline", {"kind": "timeline"})
         mk(an, "Login activity", {"kind": "login_activity"})
         mk(an, "Registry activity", {"kind": "registry_activity"})
         mk(an, "Compare live snapshots", {"kind": "snapshot_diff"})
+        mk(an, "Sigma & YARA", {"kind": "rules"})
         mk(an, "MITRE ATT&CK", {"kind": "mitre"})
         for key, label in (("graph", "Event graph"), ("predictions", "Activity predictions"), ("branches", "Predictive branches"), ("report", "Triage & reports")):
             mk(an, label, {"kind": key})
@@ -697,6 +713,12 @@ class MainWindow(QMainWindow):
                 page.set_result(self.investigation())
             else:
                 page.set_result(self.case, self.investigation())
+        elif kind == "monitor":
+            self.monitor.acknowledge()
+            self.pages.setCurrentWidget(self.monitor)
+        elif kind == "rules":
+            self.rules.refresh()
+            self.pages.setCurrentWidget(self.rules)
         elif kind == "mitre":
             self.mitre.refresh_result(self.investigation())
             self.pages.setCurrentWidget(self.mitre)
@@ -764,6 +786,27 @@ class MainWindow(QMainWindow):
             f"<h3>Investigation dashboard</h3><table>{stages}</table>{panel}<h3>Data sources</h3><table>{rows}</table>"
             + (f"<h3>Notes</h3><p>{esc(c.get_meta('notes'))}</p>" if c.get_meta("notes") else ""))
         self.pages.setCurrentWidget(self.info)
+
+    def validate_reference(self):
+        from ..validation import validate
+
+        def done(report, error):
+            if error:
+                if error != "cancelled":
+                    QMessageBox.warning(self, "Validation failed", error)
+                return
+            box = QMessageBox(self)
+            box.setWindowTitle("Reference validation")
+            box.setText("Reference checks passed" if report["passed"] else "Reference checks failed")
+            box.setInformativeText(
+                f"Synthetic FAT16 image · {report['matched']} of {report['expected']} records matched\n"
+                f"{len(report['missing'])} missing · {len(report['unexpected'])} unexpected\n\n"
+                + "\n".join(("Pass · " if ok else "Fail · ") + label for label, ok in report["checks"].items())
+                + "\n\nThis test covers the supplied examples only. It provides no certification.")
+            box.setDetailedText(json.dumps(report, indent=2))
+            box.exec()
+
+        self._start_job("Validating synthetic disk image", validate, done)
 
     def about(self):
         QMessageBox.about(self, "About ArtifactIQ",
